@@ -283,7 +283,19 @@ export function ThreadDetail({ threadId, onThreadGone }: { threadId: string; onT
             {t('action.forward')}
           </button>
           </div>
-        ) : null}
+        ) : (
+          <div className="mt-1.5 flex shrink-0 gap-2.5">
+            <button
+              type="button"
+              onClick={() => lastMessageDetail && openCompose({ mode: 'draft', sourceMessage: lastMessageDetail })}
+              disabled={isLastMessageLoading || !lastMessageDetail}
+              className="inline-flex h-9 items-center gap-2 rounded-md bg-[#2563eb] px-4 text-[13px] font-semibold text-white shadow-sm transition-colors hover:bg-[#1d4ed8] disabled:opacity-50"
+            >
+              <FilePenLine className="size-[15px]" aria-hidden="true" />
+              {t('compose.editDraft')}
+            </button>
+          </div>
+        )}
       </div>
     </article>
   )

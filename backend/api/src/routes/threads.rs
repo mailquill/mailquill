@@ -7,12 +7,35 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
     error::AppError, middleware::UserId, state::AppState,
 };
+
+/// One message of a thread as returned by `GET /api/threads/{thread_id}`.
+#[derive(sqlx::FromRow, Serialize)]
+struct ThreadMessageRow {
+    id: String,
+    account_id: String,
+    folder_id: String,
+    uid: i64,
+    message_id_header: Option<String>,
+    in_reply_to: Option<String>,
+    list_id: Option<String>,
+    subject: String,
+    from_addr: String,
+    to_addrs: String,
+    snippet: String,
+    internal_date: String,
+    folder_type: Option<String>,
+    folder_path: Option<String>,
+    is_read: bool,
+    is_flagged: bool,
+    /// Lets the reading pane offer "edit draft" instead of reply actions.
+    is_local_draft: bool,
+}
 
 /// Body of `PATCH /api/threads/{thread_id}/read`.
 #[derive(Deserialize)]
@@ -30,11 +53,8 @@ pub async fn get_thread(
 ) -> Result<impl IntoResponse, AppError> {
     let user_db = state.user_db_pool.get(&user.0).await?;
 
-    let rows: Vec<(
-        String, String, String, i64, Option<String>, Option<String>, Option<String>,
-        String, String, String, String, String, Option<String>, String, bool, bool,
-    )> = sqlx::query_as(
-        "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id_header, m.in_reply_to, m.list_id, m.subject, m.from_addr, m.to_addrs, m.snippet, m.internal_date, f.folder_type, f.full_path, m.is_read, m.is_flagged FROM messages m INDEXED BY idx_msg_thread_undeleted_date LEFT JOIN folders f ON f.id = m.folder_id WHERE m.thread_id = ? AND m.is_deleted = 0 ORDER BY m.internal_date ASC",
+    let rows: Vec<ThreadMessageRow> = sqlx::query_as(
+        "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id_header, m.in_reply_to, m.list_id, m.subject, m.from_addr, m.to_addrs, m.snippet, m.internal_date, f.folder_type, f.full_path AS folder_path, m.is_read, m.is_flagged, m.is_local_draft FROM messages m INDEXED BY idx_msg_thread_undeleted_date LEFT JOIN folders f ON f.id = m.folder_id WHERE m.thread_id = ? AND m.is_deleted = 0 ORDER BY m.internal_date ASC",
     )
     .bind(&thread_id)
     .fetch_all(&user_db)
@@ -48,57 +68,14 @@ pub async fn get_thread(
     // is a separate row sharing one Message-ID. Collapse them so the thread
     // shows each message once. Rows without a Message-ID are always kept.
     let mut seen = std::collections::HashSet::new();
-    let rows: Vec<_> = rows
+    let messages: Vec<_> = rows
         .into_iter()
-        .filter(|r| match &r.4 {
+        .filter(|row| match &row.message_id_header {
             Some(header) => seen.insert(header.clone()),
             None => true,
         })
         .collect();
-
-    let total = rows.len();
-    let messages: Vec<_> = rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                account_id,
-                folder_id,
-                uid,
-                message_id_header,
-                in_reply_to,
-                list_id,
-                subject,
-                from_addr,
-                to_addrs,
-                snippet,
-                internal_date,
-                folder_type,
-                folder_path,
-                is_read,
-                is_flagged,
-            )| {
-                json!({
-                    "id": id,
-                    "account_id": account_id,
-                    "folder_id": folder_id,
-                    "uid": uid,
-                    "message_id_header": message_id_header,
-                    "in_reply_to": in_reply_to,
-                    "list_id": list_id,
-                    "subject": subject,
-                    "from_addr": from_addr,
-                    "to_addrs": to_addrs,
-                    "snippet": snippet,
-                    "internal_date": internal_date,
-                    "folder_type": folder_type,
-                    "folder_path": folder_path,
-                    "is_read": is_read,
-                    "is_flagged": is_flagged,
-                })
-            },
-        )
-        .collect();
+    let total = messages.len();
 
     let thread_unread: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages WHERE thread_id = ? AND is_read = 0 AND is_deleted = 0",

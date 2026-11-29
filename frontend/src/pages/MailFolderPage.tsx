@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useOutletContext, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { MessageList } from '@/widgets/MessageList'
 import { MailListControls, type MailFilter } from '@/widgets/MailListControls'
@@ -9,6 +9,7 @@ import { useFolders } from '@/shared/hooks/useAccounts'
 import { folderLeafLabel } from '@/shared/lib/folders'
 import { LIST_WIDTH, useUiPrefs } from '@/shared/hooks/useUiPrefs'
 import { PaneResizer } from '@/shared/components/PaneResizer'
+import type { MailOutletContext } from '@/pages/MailLayout'
 import type { Message } from '@/shared/types'
 
 /**
@@ -18,6 +19,7 @@ import type { Message } from '@/shared/types'
 export function MailFolderPage() {
   const navigate = useNavigate()
   const { t } = useTranslation()
+  const { openDraft } = useOutletContext<MailOutletContext>()
   const { accountId = '', folder = '', threadId = '' } = useParams()
   const folderName = decodeURIComponent(folder)
   const [filter, setFilter] = useState<MailFilter>('all')
@@ -37,6 +39,10 @@ export function MailFolderPage() {
   const setListWidth = useUiPrefs((s) => s.setListWidth)
 
   function handleSelect(message: Message) {
+    if (message.is_local_draft) {
+      void openDraft(message.id)
+      return
+    }
     navigate(`/mail/${accountId}/${encodeURIComponent(folderName)}/${message.thread_id ?? message.id}`)
   }
 

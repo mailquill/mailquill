@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useOutletContext, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { MessageList } from '@/widgets/MessageList'
 import { ThreadDetail } from '@/widgets/ReadingPane'
 import { Loader2 } from 'lucide-react'
 import { useRemoteSearchMessages, useSearchMessages } from '@/shared/hooks/useMessages'
+import type { MailOutletContext } from '@/pages/MailLayout'
 import type { Message } from '@/shared/types'
 
 /**
@@ -13,6 +14,7 @@ import type { Message } from '@/shared/types'
  */
 export function SearchPage() {
   const { t } = useTranslation()
+  const { openDraft } = useOutletContext<MailOutletContext>()
   const [searchParams, setSearchParams] = useSearchParams()
   const query = searchParams.get('q') ?? ''
   // The opened thread lives in the URL alongside the search, so selecting a
@@ -50,6 +52,10 @@ export function SearchPage() {
   const serverFailed = remote.isError || (remote.data?.failedAccounts ?? 0) > 0
 
   function handleSelect(message: Message) {
+    if (message.is_local_draft) {
+      void openDraft(message.id)
+      return
+    }
     if (!message.thread_id) return
     const next = new URLSearchParams(searchParams)
     next.set('thread', message.thread_id)

@@ -2,9 +2,12 @@ import { lazy, Suspense, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Outlet, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
+import { useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
 import type { ComposeInitialState } from '@/features/compose'
 import { useOnlineStatus } from '@/shared/hooks/useOnlineStatus'
 import { useSyncActivity } from '@/shared/hooks/useAccounts'
+import { fetchMessage } from '@/shared/hooks/useMessages'
 import { SIDEBAR_WIDTH, useUiPrefs } from '@/shared/hooks/useUiPrefs'
 import { useMailNotifications } from '@/shared/hooks/useMailNotifications'
 import { useSendProgressToasts } from '@/shared/hooks/useSendProgressToasts'
@@ -18,9 +21,11 @@ const ComposeDialog = lazy(() => import('@/features/compose').then((module) => (
 /**
  * Context handed to mail routes via `useOutletContext`.
  * @property openCompose - Open the compose dialog, optionally seeded with a reply/forward/draft state; defaults to a blank message.
+ * @property openDraft - Load a local draft by message id and open it in the compose dialog for editing; shows a toast when loading fails.
  */
 export interface MailOutletContext {
   openCompose: (state?: ComposeInitialState) => void
+  openDraft: (messageId: string) => Promise<void>
 }
 
 function PageLoadingFallback() {
@@ -39,6 +44,8 @@ function PageLoadingFallback() {
  * @returns The full-height layout.
  */
 export function MailLayout() {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
   const isOnline = useOnlineStatus()
   const navigate = useNavigate()
   // Watch background syncs app-wide: auto-refresh folders/messages on completion.
@@ -56,6 +63,14 @@ export function MailLayout() {
     setComposeState(state)
     setComposeKey((current) => current + 1)
     setIsComposeOpen(true)
+  }
+
+  async function openDraft(messageId: string) {
+    try {
+      openCompose({ mode: 'draft', sourceMessage: await fetchMessage(queryClient, messageId) })
+    } catch (error) {
+      toast.error(t('mail.actionFailed', { error: error instanceof Error ? error.message : String(error) }))
+    }
   }
 
   return (
@@ -77,7 +92,7 @@ export function MailLayout() {
         <TopBar onSettings={() => navigate('/mail/settings')} />
         <div className="min-h-0 flex-1">
           <Suspense fallback={<PageLoadingFallback />}>
-            <Outlet context={{ openCompose } satisfies MailOutletContext} />
+            <Outlet context={{ openCompose, openDraft } satisfies MailOutletContext} />
           </Suspense>
         </div>
       </main>

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import { useOutletContext, useParams, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { MessageList } from '@/widgets/MessageList'
 import { MailListControls, type MailFilter } from '@/widgets/MailListControls'
@@ -9,6 +9,7 @@ import { useAccounts } from '@/shared/hooks/useAccounts'
 import { LIST_WIDTH, useUiPrefs } from '@/shared/hooks/useUiPrefs'
 import { PaneResizer } from '@/shared/components/PaneResizer'
 import { UNIFIED_LABEL_KEY, isUnifiedView } from '@/shared/lib/unifiedViews'
+import type { MailOutletContext } from '@/pages/MailLayout'
 import type { Message } from '@/shared/types'
 
 /**
@@ -17,6 +18,7 @@ import type { Message } from '@/shared/types'
  */
 export function UnifiedMailboxPage() {
   const { t } = useTranslation()
+  const { openDraft } = useOutletContext<MailOutletContext>()
   const { view: viewParam } = useParams()
   const [searchParams] = useSearchParams()
   const accountId = searchParams.get('account') ?? undefined
@@ -46,8 +48,13 @@ export function UnifiedMailboxPage() {
   const setListWidth = useUiPrefs((s) => s.setListWidth)
 
   // Open the thread inline in the reading pane; keep the unified list and the
-  // clicked row highlighted rather than navigating to a folder route.
+  // clicked row highlighted rather than navigating to a folder route. A local
+  // draft opens straight in the editor instead.
   function handleSelect(message: Message) {
+    if (message.is_local_draft) {
+      void openDraft(message.id)
+      return
+    }
     setSelectedMessage(message)
   }
 

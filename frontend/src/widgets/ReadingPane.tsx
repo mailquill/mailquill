@@ -158,7 +158,8 @@ export function ThreadDetail({ threadId, onThreadGone }: { threadId: string; onT
   const lastMessageSource = lastMessageDetail ?? lastMessage
   const lastMessageBodyReady = hasCompleteBody(lastMessageDetail)
   const lastMessageIsSpam = isSpamMessage(lastMessage)
-  const lastMessageIsDraft = Boolean(lastMessage.is_local_draft)
+  // The detail carries the flag too; it covers thread responses without it.
+  const lastMessageIsDraft = Boolean(lastMessage.is_local_draft || lastMessageDetail?.is_local_draft)
   const hasSpamMessages = messages.some(isSpamMessage)
 
   return (

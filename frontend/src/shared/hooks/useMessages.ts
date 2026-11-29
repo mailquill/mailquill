@@ -116,6 +116,21 @@ export function useMessage(id: string) {
 }
 
 /**
+ * Load the current detail of a message outside of a component, bypassing the
+ * cache age so a just-saved draft is read back as stored.
+ * @param queryClient - The query client holding the `['message', id]` cache.
+ * @param id - Message to load.
+ * @returns The message detail; rejects when the request fails.
+ */
+export function fetchMessage(queryClient: QueryClient, id: string) {
+  return queryClient.fetchQuery({
+    queryKey: ['message', id],
+    queryFn: () => apiGet<Message>(`/messages/${id}`),
+    staleTime: 0,
+  })
+}
+
+/**
  * Warm the detail cache before a message is opened in the reading pane.
  * @param queryClient - The query client holding the `['message', id]` cache.
  * @param id - Message to prefetch.
@@ -516,14 +531,19 @@ export function useSendMessage() {
 
 /**
  * Persist a provider-neutral local draft through `POST /drafts` and refresh the
- * mail lists, folders and counts so the drafts view picks it up.
+ * mail lists, folders, counts and the draft's own detail so every view picks it up.
  * @returns A mutation taking a `SaveDraftInput` and resolving to the draft `{ id }`.
  */
 export function useSaveDraft() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (draft: SaveDraftInput) => apiPost<{ id: string }>('/drafts', draft),
-    onSuccess: () => invalidateMailLists(qc),
+    onSuccess: ({ id }) => {
+      invalidateMailLists(qc)
+      // An open reading pane shows the draft from these caches.
+      qc.invalidateQueries({ queryKey: ['message', id] })
+      qc.invalidateQueries({ queryKey: ['thread', id] })
+    },
   })
 }
 

@@ -1,12 +1,14 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Account, SyncStatus } from '@/shared/types'
+import type { Account, ConnectionTestResult, SyncStatus } from '@/shared/types'
 import { AccountCard } from './SettingsPage'
 
 const updateMutate = vi.fn((_variables: unknown, options?: { onSuccess?: () => void }) => options?.onSuccess?.())
+const testConnectionMutate = vi.fn()
 const { oauthRedirect } = vi.hoisted(() => ({ oauthRedirect: vi.fn() }))
 let syncStatus: Partial<SyncStatus> | undefined
+let testConnectionResult: ConnectionTestResult | undefined
 
 vi.mock('@/shared/hooks/useAccounts', () => ({
   useUpdateAccount: () => ({ mutate: updateMutate, isPending: false, isError: false, error: null }),
@@ -15,6 +17,13 @@ vi.mock('@/shared/hooks/useAccounts', () => ({
   useSetFolderSync: () => ({ mutate: vi.fn() }),
   useSetAllFoldersSync: () => ({ mutate: vi.fn() }),
   useSyncStatus: () => ({ data: syncStatus }),
+  useTestConnection: () => ({
+    mutate: testConnectionMutate,
+    isPending: false,
+    isError: false,
+    error: null,
+    data: testConnectionResult,
+  }),
   useEnableMailboxContacts: () => ({ mutate: vi.fn(), isPending: false }),
   useDisableMailboxContacts: () => ({ mutate: vi.fn(), isPending: false }),
   useDiscoverMailboxContacts: () => ({ mutate: vi.fn(), isPending: false, data: null, error: null }),
@@ -51,8 +60,10 @@ const account = {
 describe('account credential editing and reauth', () => {
   beforeEach(() => {
     updateMutate.mockClear()
+    testConnectionMutate.mockClear()
     oauthRedirect.mockClear()
     syncStatus = undefined
+    testConnectionResult = undefined
   })
 
   it('leaves password fields blank and omits them from the save payload when untouched', async () => {
@@ -117,5 +128,38 @@ describe('account credential editing and reauth', () => {
 
     const smtpPassword = await screen.findByLabelText('SMTP password')
     await waitFor(() => expect(smtpPassword).toHaveFocus())
+  })
+
+  it('tests the saved connection on demand', async () => {
+    const user = userEvent.setup()
+    render(<AccountCard account={account} />)
+
+    await user.click(screen.getByRole('button', { name: 'Test connection' }))
+
+    expect(testConnectionMutate).toHaveBeenCalledWith('mailbox-1')
+  })
+
+  it('shows each service result and the failure detail after a test', () => {
+    testConnectionResult = {
+      account_id: 'mailbox-1',
+      state: 'error',
+      oauth_provider: null,
+      imap: { status: 'ok', error: null },
+      smtp: { status: 'failed', error: '535 authentication failed' },
+      checked_at: '2026-12-03T10:00:00Z',
+    }
+    render(<AccountCard account={account} />)
+
+    expect(screen.getAllByText('IMAP').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('SMTP').length).toBeGreaterThan(0)
+    expect(screen.getByText(/535 authentication failed/)).toBeInTheDocument()
+  })
+
+  it('offers reconnect for an OAuth account even before an error appears', async () => {
+    const user = userEvent.setup()
+    render(<AccountCard account={{ ...account, oauth_provider: 'google' }} />)
+
+    await user.click(screen.getByRole('button', { name: 'Reconnect' }))
+    expect(oauthRedirect).toHaveBeenCalledWith('google', 'mailbox-1')
   })
 })

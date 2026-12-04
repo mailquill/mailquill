@@ -60,9 +60,10 @@ import {
   useDisableMailboxContacts,
   useDiscoverMailboxContacts,
   useSyncStatus,
+  useTestConnection,
 } from '@/shared/hooks/useAccounts'
 import { useSyncContactAccount } from '@/shared/hooks/useContacts'
-import { startOAuthRedirect, oauthProviderFromStatus } from '@/shared/lib/oauth'
+import { startOAuthRedirect, oauthProviderFromStatus, oauthProviderForAccount } from '@/shared/lib/oauth'
 import { useThemeStore, type ThemePref } from '@/shared/hooks/useTheme'
 import { useUiPrefs, type Density, type CalendarGrouping } from '@/shared/hooks/useUiPrefs'
 import { getLangPref, setLangPref, type LangPref } from '@/shared/i18n'
@@ -83,7 +84,7 @@ import {
   useEnablePushNotifications,
   useVapidPublicKey,
 } from '@/shared/hooks/usePushNotifications'
-import type { Account, DiscoveredContactBook } from '@/shared/types'
+import type { Account, ConnectionCheck, ConnectionTestResult, DiscoveredContactBook } from '@/shared/types'
 
 type Section = 'accounts' | 'calendar' | 'appearance' | 'composing' | 'notifications' | 'rules' | 'privacy'
 
@@ -299,6 +300,68 @@ type AccountEditInput = z.input<typeof accountEditSchema>
 type AccountEditData = z.output<typeof accountEditSchema>
 
 /**
+ * One service outcome chip in a connection-test summary.
+ * @param props - `label` is the service name; `check` is absent when the
+ *   service was not part of this account's test.
+ * @returns A coloured pill, or `null` when there is nothing to show.
+ */
+function ConnectionCheckPill({ label, check }: { label: string; check?: ConnectionCheck }) {
+  if (!check) return null
+  if (check.status === 'skipped') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-secondary px-2.5 py-1 text-[11px] font-bold text-muted-foreground">
+        {label}
+      </span>
+    )
+  }
+  const ok = check.status === 'ok'
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold',
+        ok ? 'bg-[#16a34a]/10 text-[#15803d]' : 'bg-destructive/10 text-destructive',
+      )}
+    >
+      {ok ? <Check className="size-3" strokeWidth={3} /> : <AlertCircle className="size-3" />}
+      {label}
+    </span>
+  )
+}
+
+/**
+ * Per-service results of a connection test.
+ * @param props - `result` is the server's test result.
+ * @returns The summary row.
+ */
+function ConnectionTestSummary({ result }: { result: ConnectionTestResult }) {
+  const { t } = useTranslation()
+  const checks: [string, ConnectionCheck | undefined][] = [
+    [t('settings.connectionOauth'), result.oauth],
+    ['IMAP', result.imap],
+    ['SMTP', result.smtp],
+    [t('settings.connectionMailApi'), result.mail_api],
+  ]
+  const failures = checks.filter(
+    (entry): entry is [string, ConnectionCheck] => entry[1]?.status === 'failed',
+  )
+
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-border px-4 py-2.5 text-[12px]" aria-live="polite">
+      <div className="flex flex-wrap items-center gap-2">
+        {checks.map(([label, check]) => (
+          <ConnectionCheckPill key={label} label={label} check={check} />
+        ))}
+      </div>
+      {failures.map(([label, check]) => (
+        <p key={label} className="text-destructive">
+          <span className="font-semibold">{label}:</span> {check.error}
+        </p>
+      ))}
+    </div>
+  )
+}
+
+/**
  * Expandable card for one mail account in the settings: identity and colour, sync mode and interval, IMAP/SMTP/DAV server fields with autodetection, credential changes (blank password keeps the stored one), untrusted-certificate retry, contact sync capability, and account deletion.
  * @param props - `account` is the account to edit; `autoFocusCredentials` opens the card and its server section immediately, used when a re-authentication is required.
  * @returns The account card.
@@ -318,6 +381,7 @@ export function AccountCard({
   const [tlsRetryData, setTlsRetryData] = useState<AccountEditData | null>(null)
   const updateAccount = useUpdateAccount()
   const deleteAccount = useDeleteAccount()
+  const testConnection = useTestConnection()
   const { data: syncStatus } = useSyncStatus(account.id)
   const color = resolveAccountColor(account)
   const pInfo = providerInfo(account.primary_email)
@@ -415,6 +479,7 @@ export function AccountCard({
 
   const tlsCertificate = tlsCertificateFromError(updateAccount.error)
   const reauthProvider = oauthProviderFromStatus(syncStatus)
+  const oauthProvider = oauthProviderForAccount(account, syncStatus)
   const needsCredentialFix = !reauthProvider && syncStatus?.state === 'error'
 
   return (
@@ -474,6 +539,41 @@ export function AccountCard({
           </button>
         </div>
       )}
+
+      {/* Connection check — always available so a broken token or credential
+          is visible without waiting for sync/send to fail. OAuth accounts also
+          get a reconnect action here, even when no error is currently shown. */}
+      <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-2.5">
+        <button
+          type="button"
+          onClick={() => testConnection.mutate(account.id)}
+          disabled={testConnection.isPending}
+          className="inline-flex h-[30px] items-center gap-1.5 rounded-[7px] border border-border bg-background px-3 text-[12px] font-semibold transition-colors hover:bg-secondary disabled:cursor-default disabled:text-muted-foreground"
+        >
+          {testConnection.isPending ? (
+            <RefreshCw className="size-[14px] animate-spin" />
+          ) : (
+            <ShieldCheck className="size-[14px]" />
+          )}
+          {testConnection.isPending ? t('settings.testingConnection') : t('settings.testConnection')}
+        </button>
+        {oauthProvider && !reauthProvider && (
+          <button
+            type="button"
+            onClick={() => startOAuthRedirect(oauthProvider, account.id)}
+            className="inline-flex h-[30px] items-center gap-1.5 rounded-[7px] border border-border bg-background px-3 text-[12px] font-semibold transition-colors hover:bg-secondary"
+          >
+            <ShieldAlert className="size-[14px]" />
+            {t('settings.reconnect')}
+          </button>
+        )}
+        {testConnection.isError && (
+          <span className="text-[12px] text-destructive">
+            {t('settings.connectionTestFailed')} {updateAccountErrorMessage(testConnection.error)}
+          </span>
+        )}
+      </div>
+      {testConnection.data && <ConnectionTestSummary result={testConnection.data} />}
 
       <ContactCapabilityRow account={account} />
 

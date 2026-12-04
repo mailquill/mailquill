@@ -58,3 +58,24 @@ Each user's account credentials SHALL be isolated — a user MUST NOT be able to
 - **WHEN** a user requests an account ID that belongs to another user
 - **THEN** the system returns 404 (not 403, to avoid enumeration)
 
+---
+
+### Requirement: Test account connections and reconnect
+The system SHALL let an authenticated user check an account's stored credentials against its mail servers on demand, without changing the stored settings. The check SHALL report each applicable service (OAuth token refresh, IMAP, SMTP, or the provider mail API) and SHALL never return token or password material.
+
+#### Scenario: OAuth grant expired or revoked
+- **WHEN** a user tests an OAuth account whose access token cannot be refreshed, or whose XOAUTH2 login is rejected
+- **THEN** the check reports `reauth_required` with the provider, and the client offers the provider's reconnect flow
+
+#### Scenario: Password account connectivity
+- **WHEN** a user tests an IMAP/SMTP account
+- **THEN** the incoming IMAP and outgoing SMTP checks are each reported as `ok`, `failed` (with the error) or `skipped`
+
+#### Scenario: OAuth reconnect
+- **WHEN** the user reconnects an OAuth account through the provider consent flow
+- **THEN** the stored credentials are replaced, any re-authentication marker is cleared, and sync restarts
+
+#### Scenario: OAuth accounts always offer reconnection
+- **WHEN** the settings page lists an OAuth account
+- **THEN** it offers a reconnect action even when no sync error is currently reported
+

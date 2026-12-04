@@ -87,6 +87,58 @@ pub fn build_raw_with_id(req: &SendRequest) -> Result<(String, Vec<u8>), SmtpErr
     Ok((message_id, raw))
 }
 
+/// Test SMTP connectivity and authentication without sending a message.
+///
+/// Connects, performs the TLS handshake, EHLO and AUTH (password or XOAUTH2,
+/// chosen by `auth_scheme`), then closes. Used by the settings connection
+/// check so a broken outgoing path is visible before a send fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn test_connection(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    oauth_token: Option<&str>,
+    auth_scheme: &str,
+    trusted_cert_der: Option<&[u8]>,
+) -> Result<(), SmtpError> {
+    let request = SendRequest {
+        from: String::new(),
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: String::new(),
+        body_text: None,
+        body_html: None,
+        pgp_mime_mode: None,
+        pgp_signature: None,
+        calendar_method: None,
+        calendar_ics: None,
+        in_reply_to: None,
+        references: None,
+        attachments: Vec::new(),
+        smtp_host: host.to_owned(),
+        smtp_port: port,
+        smtp_user: user.to_owned(),
+        smtp_pass: pass.to_owned(),
+        oauth_token: oauth_token.map(str::to_owned),
+        auth_scheme: auth_scheme.to_owned(),
+        trusted_cert_der: trusted_cert_der.map(<[u8]>::to_vec),
+    };
+    let transport = build_transport(&request)?;
+    let connected = transport
+        .test_connection()
+        .await
+        .map_err(|e| SmtpError::Send(e.to_string()))?;
+    if connected {
+        Ok(())
+    } else {
+        Err(SmtpError::Send(
+            "SMTP server did not confirm the connection".into(),
+        ))
+    }
+}
+
 fn build_message(req: &SendRequest) -> Result<Message, SmtpError> {
     let from: Mailbox = req
         .from

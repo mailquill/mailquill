@@ -78,6 +78,61 @@ pub struct UpdateAccountRequest {
     color: Option<String>,
 }
 
+/// One service's outcome in a connection check.
+#[derive(Debug, Serialize)]
+pub struct ConnectionCheck {
+    /// `ok`, `failed` or `skipped`.
+    status: &'static str,
+    /// Failure detail; absent on success and when skipped.
+    error: Option<String>,
+}
+
+impl ConnectionCheck {
+    fn ok() -> Self {
+        Self {
+            status: "ok",
+            error: None,
+        }
+    }
+
+    fn failed(error: impl Into<String>) -> Self {
+        Self {
+            status: "failed",
+            error: Some(error.into()),
+        }
+    }
+
+    fn skipped() -> Self {
+        Self {
+            status: "skipped",
+            error: None,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.status == "failed"
+    }
+}
+
+/// Result of `POST /api/accounts/{id}/test-connection`; never includes tokens.
+#[derive(Debug, Serialize)]
+pub struct ConnectionTestResponse {
+    account_id: String,
+    /// `ok`, `reauth_required` or `error`.
+    state: &'static str,
+    /// OAuth provider that has to be reconnected, when applicable.
+    oauth_provider: Option<String>,
+    /// Access-token refresh result; absent for password accounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth: Option<ConnectionCheck>,
+    imap: ConnectionCheck,
+    smtp: ConnectionCheck,
+    /// Gmail/Graph backend check; absent for IMAP accounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mail_api: Option<ConnectionCheck>,
+    checked_at: String,
+}
+
 /// Body of `PUT /api/accounts/order`.
 #[derive(Deserialize)]
 pub struct ReorderAccountsRequest {
@@ -122,6 +177,10 @@ pub struct AccountResponse {
     sign_by_default: bool,
     color: Option<String>,
     sort_order: i64,
+    /// OAuth provider (`google`/`microsoft`) when the account signs in with
+    /// OAuth, so the client can offer a reconnect action. Never a credential.
+    #[sqlx(skip)]
+    oauth_provider: Option<String>,
     #[sqlx(skip)]
     contacts: Option<ContactCapabilitySummary>,
 }
@@ -255,6 +314,7 @@ pub async fn add_account(
         imap_port,
         &imap_user,
         &imap_pass,
+        None,
         &auth_scheme,
         tls_retry_permitted
             .then_some(imap_tls_cert_der.as_deref())
@@ -324,7 +384,7 @@ pub async fn add_account(
         .start_account(account_id.clone(), user.0.clone(), Arc::new(state.clone()))
         .await;
 
-    let row = get_account_row(&user_db, &account_id).await?;
+    let row = get_account_row(&user_db, &state.credential_key, &account_id).await?;
     Ok((StatusCode::CREATED, Json(row)).into_response())
 }
 
@@ -343,6 +403,7 @@ pub async fn list_accounts(
     .map_err(|e| AppError::Internal(e.to_string()))?;
     for row in &mut rows {
         row.contacts = contact_capability(&user_db, &row.id).await?;
+        row.oauth_provider = oauth_provider_for(&user_db, &state.credential_key, &row.id).await;
     }
 
     Ok(Json(rows))
@@ -355,7 +416,7 @@ pub async fn get_account(
     Path(account_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let user_db = state.user_db_pool.get(&user.0).await?;
-    let row = get_account_row(&user_db, &account_id).await?;
+    let row = get_account_row(&user_db, &state.credential_key, &account_id).await?;
     Ok(Json(row))
 }
 
@@ -526,8 +587,10 @@ pub async fn update_account(
             stored_trusted.as_deref()
         };
         if let Err(error) =
-            mail_sync::test_imap_connection(host, port, &imap_user, &imap_pass, &scheme, trusted)
-                .await
+            mail_sync::test_imap_connection(
+                host, port, &imap_user, &imap_pass, None, &scheme, trusted,
+            )
+            .await
         {
             if matches!(error, mail_sync::SessionError::Tls(_)) {
                 if let Some(der) = crate::routes::discover::fetch_peer_cert(host, port).await {
@@ -583,7 +646,7 @@ pub async fn update_account(
     reconcile_and_start_contacts(&state, &user.0, &user_db, &account_id, req.contacts_enabled)
         .await;
 
-    let row = get_account_row(&user_db, &account_id).await?;
+    let row = get_account_row(&user_db, &state.credential_key, &account_id).await?;
     Ok(Json(row).into_response())
 }
 
@@ -666,6 +729,271 @@ pub async fn sync_status(
         "synced": synced,
         "total": total,
     })))
+}
+
+/// `POST /api/accounts/{id}/test-connection`: verify the stored credentials
+/// against the provider now.
+///
+/// OAuth accounts refresh their access token first; a rejected grant reports
+/// `reauth_required` together with the provider so the client can start the
+/// reconnect flow. IMAP accounts test incoming mail over IMAP and outgoing
+/// mail over SMTP; Gmail/Graph API accounts test their backend. Returns
+/// per-service outcomes and never any token material.
+pub async fn test_connection(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserId>,
+    Path(account_id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let user_db = state.user_db_pool.get(&user.0).await?;
+
+    type AccountRow = (
+        Vec<u8>,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        String,
+        i64,
+        String,
+        Option<String>,
+        String,
+    );
+    let row: Option<AccountRow> = sqlx::query_as(
+        "SELECT credentials_encrypted, primary_email, imap_host, imap_port, \
+                imap_auth_scheme, imap_tls_cert, smtp_host, smtp_port, \
+                smtp_auth_scheme, smtp_tls_cert, provider_kind \
+         FROM email_accounts WHERE id = ?",
+    )
+    .bind(&account_id)
+    .fetch_optional(&user_db)
+    .await?;
+    let (
+        creds_enc,
+        primary_email,
+        imap_host,
+        imap_port,
+        imap_auth_scheme,
+        imap_tls_cert,
+        smtp_host,
+        smtp_port,
+        smtp_auth_scheme,
+        smtp_tls_cert,
+        provider_kind,
+    ) = row.ok_or(AppError::NotFound)?;
+
+    let creds_bytes = state
+        .credential_key
+        .decrypt(&creds_enc)
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let creds: serde_json::Value =
+        serde_json::from_slice(&creds_bytes).map_err(|e| AppError::Internal(e.to_string()))?;
+
+    let oauth_provider = match creds["provider"].as_str() {
+        Some("google") => Some("google".to_owned()),
+        Some("microsoft") => Some("microsoft".to_owned()),
+        // Older XOAUTH2 accounts may predate the stored provider field; the
+        // host is enough to name the right reconnect flow.
+        _ if imap_auth_scheme == "xoauth2" => inferred_oauth_provider(&imap_host),
+        _ => None,
+    };
+    let is_oauth = oauth_provider.is_some() || imap_auth_scheme == "xoauth2";
+    let kind = mail_sync::provider::ProviderKind::parse(&provider_kind);
+
+    let mut access_token = creds["oauth_access_token"].as_str().map(str::to_owned);
+    let mut oauth_check = None;
+    let mut reauth_required = false;
+    // A token that could not be refreshed must not be used for the IMAP/SMTP
+    // checks: it is expired by definition, and the resulting auth failure
+    // would be misreported as a revoked grant instead of the refresh error.
+    let mut oauth_unavailable = false;
+
+    if is_oauth {
+        match crate::oauth_tokens::fresh_access_token(&state.credential_key, &user_db, &account_id)
+            .await
+        {
+            Ok(Some(token)) => {
+                access_token = Some(token);
+                oauth_check = Some(ConnectionCheck::ok());
+            }
+            Ok(None) => {
+                oauth_unavailable = true;
+                oauth_check = Some(ConnectionCheck::failed(
+                    "OAuth credentials are missing for this account",
+                ));
+            }
+            Err(error) if crate::oauth_tokens::is_reauth_required(&error) => {
+                reauth_required = true;
+                oauth_unavailable = true;
+                oauth_check = Some(ConnectionCheck::failed(oauth_check_error(&error)));
+            }
+            Err(error) => {
+                oauth_unavailable = true;
+                oauth_check = Some(ConnectionCheck::failed(error));
+            }
+        }
+    }
+
+    let mut imap = ConnectionCheck::skipped();
+    let mut smtp = ConnectionCheck::skipped();
+    let mut mail_api = None;
+
+    let imap_username = creds["imap_username"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&primary_email)
+        .trim()
+        .to_ascii_lowercase();
+    let imap_password = creds["imap_password"].as_str().unwrap_or("");
+
+    if !reauth_required && !oauth_unavailable && kind.syncs_over_imap() {
+        let trusted = mail_sync::session::decode_trusted_cert(imap_tls_cert.as_deref());
+        imap = match mail_sync::test_imap_connection(
+            &imap_host,
+            imap_port as u16,
+            &imap_username,
+            imap_password,
+            access_token.as_deref(),
+            &imap_auth_scheme,
+            trusted.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => ConnectionCheck::ok(),
+            Err(error) => {
+                // A rejected XOAUTH2 login means the grant is no longer valid.
+                if is_oauth && matches!(error, mail_sync::SessionError::Auth(_)) {
+                    reauth_required = true;
+                }
+                ConnectionCheck::failed(error.to_string())
+            }
+        };
+    }
+
+    if !reauth_required && !oauth_unavailable && kind.sends_over_smtp() {
+        smtp = if is_oauth && access_token.is_none() {
+            ConnectionCheck::failed("OAuth access token is unavailable")
+        } else {
+            let smtp_username = creds["smtp_username"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&primary_email)
+                .trim()
+                .to_ascii_lowercase();
+            let smtp_password = creds["smtp_password"].as_str().unwrap_or("");
+            let trusted = mail_sync::session::decode_trusted_cert(smtp_tls_cert.as_deref());
+            match smtp::test_connection(
+                &smtp_host,
+                smtp_port as u16,
+                &smtp_username,
+                smtp_password,
+                access_token.as_deref(),
+                &smtp_auth_scheme,
+                trusted.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => ConnectionCheck::ok(),
+                Err(error) => {
+                    let message = error.to_string();
+                    if is_oauth && smtp_auth_rejected(&message) {
+                        reauth_required = true;
+                    }
+                    ConnectionCheck::failed(message)
+                }
+            }
+        };
+    }
+
+    if !reauth_required
+        && !oauth_unavailable
+        && !kind.syncs_over_imap()
+        && !kind.sends_over_smtp()
+    {
+        let config = mail_sync::provider::ProviderConfig {
+            oauth_access_token: access_token.clone(),
+            db: Some(user_db.clone()),
+            account_id: account_id.clone(),
+            ..Default::default()
+        };
+        mail_api = Some(match mail_sync::provider::connect(kind, &config).await {
+            Ok(mut provider) => {
+                let result = provider.list_folders().await;
+                let _ = provider.close().await;
+                match result {
+                    Ok(_) => ConnectionCheck::ok(),
+                    Err(error) => {
+                        if is_oauth
+                            && matches!(
+                                error,
+                                mail_sync::provider::ProviderError::Http { status: 401, .. }
+                            )
+                        {
+                            reauth_required = true;
+                        }
+                        ConnectionCheck::failed(error.to_string())
+                    }
+                }
+            }
+            Err(error) => ConnectionCheck::failed(error.to_string()),
+        });
+    }
+
+    let failed = oauth_check.as_ref().is_some_and(ConnectionCheck::is_failed)
+        || imap.is_failed()
+        || smtp.is_failed()
+        || mail_api.as_ref().is_some_and(ConnectionCheck::is_failed);
+    let state_label = if reauth_required {
+        "reauth_required"
+    } else if failed {
+        "error"
+    } else {
+        "ok"
+    };
+
+    Ok(Json(ConnectionTestResponse {
+        account_id,
+        state: state_label,
+        oauth_provider,
+        oauth: oauth_check,
+        imap,
+        smtp,
+        mail_api,
+        checked_at: chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
+/// Strip the internal re-authentication marker from an OAuth error (the client
+/// gets the provider separately in the response).
+fn oauth_check_error(error: &str) -> String {
+    match error.strip_prefix(crate::oauth_tokens::REAUTH_REQUIRED_PREFIX) {
+        Some(provider) => format!("OAuth access for {provider} expired or was revoked"),
+        None => error.to_owned(),
+    }
+}
+
+/// Whether an SMTP failure is an authentication rejection (as opposed to a
+/// network or TLS failure), which for XOAUTH2 means the grant is invalid.
+fn smtp_auth_rejected(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("authentication")
+        || lower.contains("invalid credentials")
+        || lower.contains(" 535 ")
+        || lower.starts_with("535 ")
+        || lower.contains("5.7.8")
+}
+
+/// Best-effort OAuth provider for an XOAUTH2 account whose credentials lack a
+/// stored `provider` field.
+fn inferred_oauth_provider(imap_host: &str) -> Option<String> {
+    let host = imap_host.to_ascii_lowercase();
+    if host.contains("gmail") {
+        Some("google".to_owned())
+    } else if host.contains("office365") || host.contains("outlook") {
+        Some("microsoft".to_owned())
+    } else {
+        None
+    }
 }
 
 async fn account_sync_progress(
@@ -942,6 +1270,7 @@ use std::sync::Arc;
 
 async fn get_account_row(
     db: &sqlx::SqlitePool,
+    credential_key: &mailquill_core::crypto::CredentialKey,
     account_id: &str,
 ) -> Result<AccountResponse, AppError> {
     let mut row: AccountResponse =
@@ -953,7 +1282,30 @@ async fn get_account_row(
         .await?
         .ok_or(AppError::NotFound)?;
     row.contacts = contact_capability(db, account_id).await?;
+    row.oauth_provider = oauth_provider_for(db, credential_key, account_id).await;
     Ok(row)
+}
+
+/// OAuth provider stored with the account's credentials, if any. Returns only
+/// the provider name (`google`/`microsoft`), never token material.
+async fn oauth_provider_for(
+    db: &sqlx::SqlitePool,
+    credential_key: &mailquill_core::crypto::CredentialKey,
+    account_id: &str,
+) -> Option<String> {
+    let encrypted: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT credentials_encrypted FROM email_accounts WHERE id = ?")
+            .bind(account_id)
+            .fetch_optional(db)
+            .await
+            .ok()?;
+    let decrypted = credential_key.decrypt(encrypted.as_ref()?).ok()?;
+    let credentials: serde_json::Value = serde_json::from_slice(&decrypted).ok()?;
+    match credentials["provider"].as_str() {
+        Some("google") => Some("google".into()),
+        Some("microsoft") => Some("microsoft".into()),
+        _ => None,
+    }
 }
 
 async fn contact_capability(

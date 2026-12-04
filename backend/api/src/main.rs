@@ -231,6 +231,10 @@ async fn main() {
         )
         .route("/accounts/{id}/sync", post(routes::accounts::trigger_sync))
         .route(
+            "/accounts/{id}/test-connection",
+            post(routes::accounts::test_connection),
+        )
+        .route(
             "/accounts/{id}/sync-status",
             get(routes::accounts::sync_status),
         )

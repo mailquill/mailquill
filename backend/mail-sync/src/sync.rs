@@ -274,13 +274,28 @@ async fn sync_account(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let db = app.user_db(user_id).await?;
 
-    let (body_sync_mode, provider_kind): (String, String) =
-        sqlx::query_as("SELECT body_sync_mode, provider_kind FROM email_accounts WHERE id = ?")
-            .bind(account_id)
-            .fetch_optional(&db)
-            .await?
-            .ok_or("account not found")?;
+    let (body_sync_mode, provider_kind, auth_scheme, creds_enc): (String, String, String, Vec<u8>) =
+        sqlx::query_as(
+            "SELECT body_sync_mode, provider_kind, imap_auth_scheme, credentials_encrypted \
+             FROM email_accounts WHERE id = ?",
+        )
+        .bind(account_id)
+        .fetch_optional(&db)
+        .await?
+        .ok_or("account not found")?;
     let provider_kind = ProviderKind::parse(&provider_kind);
+    // XOAUTH2 accounts authenticate with an OAuth grant, so an IMAP auth
+    // rejection means the user has to reconnect, not retype a password. Read
+    // the provider from the encrypted credentials to name it in the status.
+    let oauth_provider = if auth_scheme == "xoauth2" {
+        app.credential_key()
+            .decrypt(&creds_enc)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|creds| creds["provider"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
 
     let mut provider = open_provider(account_id, user_id, app).await?;
 
@@ -297,7 +312,7 @@ async fn sync_account(
     let folders = provider
         .list_folders()
         .await
-        .map_err(|error| normalize_provider_error(provider_kind, error))?;
+        .map_err(|error| normalize_provider_error(provider_kind, oauth_provider.as_deref(), error))?;
     let stored_folders: HashMap<String, (String, String)> =
         sqlx::query_as("SELECT full_path, name, folder_type FROM folders WHERE account_id = ?")
             .bind(account_id)
@@ -385,7 +400,9 @@ async fn sync_account(
             }
             Ok(None) => {}
             Err(error) => {
-                if let Some(error) = oauth_reauthentication_error(provider_kind, &error) {
+                if let Some(error) =
+                    oauth_reauthentication_error(provider_kind, oauth_provider.as_deref(), &error)
+                {
                     return Err(error.into());
                 }
             }
@@ -393,7 +410,9 @@ async fn sync_account(
         match provider.folder_status(&folder.full_path).await {
             Ok(status) => total += status.exists as i64,
             Err(error) => {
-                if let Some(error) = oauth_reauthentication_error(provider_kind, &error) {
+                if let Some(error) =
+                    oauth_reauthentication_error(provider_kind, oauth_provider.as_deref(), &error)
+                {
                     return Err(error.into());
                 }
             }
@@ -428,7 +447,9 @@ async fn sync_account(
         )
         .await
         {
-            if let Some(error) = oauth_reauthentication_error(provider_kind, e.as_ref()) {
+            if let Some(error) =
+                oauth_reauthentication_error(provider_kind, oauth_provider.as_deref(), e.as_ref())
+            {
                 return Err(error.into());
             }
             warn!(
@@ -444,9 +465,10 @@ async fn sync_account(
 
 fn normalize_provider_error(
     provider_kind: ProviderKind,
+    oauth_provider: Option<&str>,
     error: ProviderError,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    match oauth_reauthentication_error(provider_kind, &error) {
+    match oauth_reauthentication_error(provider_kind, oauth_provider, &error) {
         Some(error) => error.into(),
         None => Box::new(error),
     }
@@ -454,16 +476,34 @@ fn normalize_provider_error(
 
 fn oauth_reauthentication_error(
     provider_kind: ProviderKind,
+    oauth_provider: Option<&str>,
     error: &(dyn std::error::Error + Send + Sync + 'static),
 ) -> Option<&'static str> {
+    // An XOAUTH2 login rejected by an IMAP server means the grant is no longer
+    // valid, exactly like a 401 from a provider API. The provider is only
+    // known for OAuth accounts; password accounts keep the ordinary error.
+    if let Some(ProviderError::Session(crate::session::SessionError::Auth(_))) =
+        error.downcast_ref::<ProviderError>()
+    {
+        return oauth_reauthentication_tag(oauth_provider);
+    }
+
     let ProviderError::Http { status: 401, .. } = error.downcast_ref::<ProviderError>()? else {
         return None;
     };
 
-    match provider_kind {
+    oauth_reauthentication_tag(oauth_provider).or(match provider_kind {
         ProviderKind::GmailApi => Some("oauth_reauthentication_required:google"),
         ProviderKind::OutlookApi => Some("oauth_reauthentication_required:microsoft"),
         ProviderKind::Imap | ProviderKind::GmailImap => None,
+    })
+}
+
+fn oauth_reauthentication_tag(provider: Option<&str>) -> Option<&'static str> {
+    match provider {
+        Some("google") => Some("oauth_reauthentication_required:google"),
+        Some("microsoft") => Some("oauth_reauthentication_required:microsoft"),
+        _ => None,
     }
 }
 
@@ -2380,15 +2420,36 @@ mod tests {
         };
 
         assert_eq!(
-            oauth_reauthentication_error(ProviderKind::GmailApi, &unauthorized),
+            oauth_reauthentication_error(ProviderKind::GmailApi, None, &unauthorized),
             Some("oauth_reauthentication_required:google")
         );
         assert_eq!(
-            oauth_reauthentication_error(ProviderKind::OutlookApi, &unauthorized),
+            oauth_reauthentication_error(ProviderKind::OutlookApi, None, &unauthorized),
             Some("oauth_reauthentication_required:microsoft")
         );
         assert_eq!(
-            oauth_reauthentication_error(ProviderKind::Imap, &unauthorized),
+            oauth_reauthentication_error(ProviderKind::Imap, None, &unauthorized),
+            None
+        );
+    }
+
+    #[test]
+    fn xoauth2_imap_auth_rejection_requires_reauthentication() {
+        let rejected = ProviderError::Session(crate::session::SessionError::Auth(
+            "invalid credentials".into(),
+        ));
+
+        assert_eq!(
+            oauth_reauthentication_error(ProviderKind::GmailImap, Some("google"), &rejected),
+            Some("oauth_reauthentication_required:google")
+        );
+        assert_eq!(
+            oauth_reauthentication_error(ProviderKind::Imap, Some("microsoft"), &rejected),
+            Some("oauth_reauthentication_required:microsoft")
+        );
+        // A password account's rejected login is an ordinary sync error.
+        assert_eq!(
+            oauth_reauthentication_error(ProviderKind::Imap, None, &rejected),
             None
         );
     }
@@ -2401,7 +2462,7 @@ mod tests {
         };
 
         assert_eq!(
-            oauth_reauthentication_error(ProviderKind::GmailApi, &forbidden),
+            oauth_reauthentication_error(ProviderKind::GmailApi, None, &forbidden),
             None
         );
     }

@@ -27,12 +27,17 @@ use std::sync::Arc;
 
 pub use session::SessionError;
 
-/// Test IMAP connectivity with given credentials (used during account creation).
+/// Test IMAP connectivity with given credentials (used during account creation
+/// and connection checks).
+///
+/// `oauth_token` carries a fresh XOAUTH2 access token for OAuth accounts;
+/// password accounts leave it `None`.
 pub async fn test_imap_connection(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
+    oauth_token: Option<&str>,
     auth_scheme: &str,
     trusted_cert_der: Option<&[u8]>,
 ) -> Result<(), SessionError> {
@@ -41,7 +46,7 @@ pub async fn test_imap_connection(
         port,
         username,
         password,
-        None,
+        oauth_token,
         auth_scheme,
         trusted_cert_der,
     )

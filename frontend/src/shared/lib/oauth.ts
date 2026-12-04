@@ -1,5 +1,5 @@
 import { useAuthStore } from '@/app/store'
-import type { SyncStatus } from '@/shared/types'
+import type { Account, SyncStatus } from '@/shared/types'
 
 /**
  * Begin an OAuth connect flow by navigating the browser to the provider-start
@@ -29,4 +29,28 @@ export function oauthProviderFromStatus(status?: SyncStatus): 'google' | 'micros
   if (status?.state !== 'reauth_required') return null
   const provider = status.error?.split(':', 2)[1]
   return provider === 'google' || provider === 'microsoft' ? provider : null
+}
+
+/**
+ * The OAuth provider of an account, for offering a reconnect action even when
+ * no re-authentication error is currently reported. Prefers the provider the
+ * server stored with the account's credentials, then a sync-status error, and
+ * finally the address's provider defaults.
+ * @param account - Account to resolve.
+ * @param status - Its optional sync status.
+ * @returns The provider, or `null` for non-OAuth accounts.
+ */
+export function oauthProviderForAccount(
+  account: Account,
+  status?: SyncStatus,
+): 'google' | 'microsoft' | null {
+  if (account.oauth_provider) return account.oauth_provider
+  const fromStatus = oauthProviderFromStatus(status)
+  if (fromStatus) return fromStatus
+  const domain = account.primary_email.split('@')[1]?.toLowerCase() ?? ''
+  if (domain === 'gmail.com' || domain === 'googlemail.com') return 'google'
+  if (['outlook.com', 'outlook.de', 'hotmail.com', 'hotmail.de', 'live.com', 'live.de', 'msn.com'].includes(domain)) {
+    return 'microsoft'
+  }
+  return null
 }

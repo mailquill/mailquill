@@ -21,6 +21,8 @@ export interface Account {
   color?: string | null
   sort_order: number
   contacts: ContactCapability | null
+  /** OAuth provider when the account signs in with OAuth, for reconnect actions. */
+  oauth_provider?: 'google' | 'microsoft' | null
 }
 
 export type ContactCapabilityState =
@@ -130,6 +132,29 @@ export interface SyncStatus {
   error: string | null
   synced: number
   total: number
+}
+
+/** Outcome of one service in a connection check. */
+export interface ConnectionCheck {
+  /** `ok`, `failed` or `skipped`. */
+  status: 'ok' | 'failed' | 'skipped'
+  /** Failure detail; null on success and when skipped. */
+  error: string | null
+}
+
+/** Result of `POST /accounts/:id/test-connection`. */
+export interface ConnectionTestResult {
+  account_id: string
+  /** `ok`, `reauth_required` or `error`. */
+  state: 'ok' | 'reauth_required' | 'error'
+  oauth_provider: 'google' | 'microsoft' | null
+  /** Access-token refresh result; absent for password accounts. */
+  oauth?: ConnectionCheck
+  imap: ConnectionCheck
+  smtp: ConnectionCheck
+  /** Gmail/Graph backend check; absent for IMAP accounts. */
+  mail_api?: ConnectionCheck
+  checked_at: string
 }
 
 export interface Settings {

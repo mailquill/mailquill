@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { useQuery, useQueries, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiPatch, apiDelete } from '@/shared/api'
 import { accountColor, resolveAccountColor } from '@/shared/lib/avatar'
-import type { Account, DiscoveredContactBook, Folder, SyncStatus } from '@/shared/types'
+import type { Account, ConnectionTestResult, DiscoveredContactBook, Folder, SyncStatus } from '@/shared/types'
 
 /**
  * All mail accounts of the signed-in user from `GET /accounts`, cached under
@@ -237,6 +237,21 @@ export function useSetAllFoldersSync(accountId: string) {
 export function useTriggerSync() {
   return useMutation({
     mutationFn: (accountId: string) => apiPost(`/accounts/${accountId}/sync`),
+  })
+}
+
+/**
+ * Check an account's stored credentials against its servers through
+ * `POST /accounts/:id/test-connection`. For OAuth accounts this refreshes the
+ * access token first, so an expired or revoked grant is reported instead of
+ * failing later in sync or send.
+ * @returns A mutation taking the account id and resolving to per-service
+ *   results (the result is also used by the account card to offer a reconnect).
+ */
+export function useTestConnection() {
+  return useMutation({
+    mutationFn: (accountId: string) =>
+      apiPost<ConnectionTestResult>(`/accounts/${accountId}/test-connection`),
   })
 }
 

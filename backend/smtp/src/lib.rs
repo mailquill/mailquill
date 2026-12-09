@@ -19,12 +19,14 @@ pub enum SmtpError {
     Attachment(String),
 }
 
+#[derive(Clone)]
 pub struct AttachmentData {
     pub filename: String,
     pub content_type: String,
     pub data: String, // base64-encoded
 }
 
+#[derive(Clone)]
 pub struct SendRequest {
     pub from: String,
     pub to: Vec<String>,
@@ -53,8 +55,25 @@ pub struct SendRequest {
 }
 
 /// Send an email and return (Message-ID, raw bytes for IMAP APPEND).
+///
+/// An OAuth account normally authenticates with XOAUTH2. If the server does
+/// not advertise that mechanism and the account also has a stored password,
+/// delivery is retried with password authentication instead.
 pub async fn send(req: SendRequest) -> Result<(String, Vec<u8>), SmtpError> {
-    let message = build_message(&req)?;
+    match deliver_with_auth(&req).await {
+        Err(error) if xoauth2_unavailable(&req, &error) => {
+            if req.smtp_pass.is_empty() {
+                Err(xoauth2_unsupported_error())
+            } else {
+                deliver_with_auth(&password_fallback(&req)).await
+            }
+        }
+        result => result,
+    }
+}
+
+async fn deliver_with_auth(req: &SendRequest) -> Result<(String, Vec<u8>), SmtpError> {
+    let message = build_message(req)?;
     let raw = message.formatted();
 
     let message_id = message
@@ -64,7 +83,7 @@ pub async fn send(req: SendRequest) -> Result<(String, Vec<u8>), SmtpError> {
         .trim()
         .to_owned();
 
-    let transport = build_transport(&req)?;
+    let transport = build_transport(req)?;
     transport
         .send(message)
         .await
@@ -89,8 +108,9 @@ pub fn build_raw_with_id(req: &SendRequest) -> Result<(String, Vec<u8>), SmtpErr
 
 /// Test SMTP connectivity and authentication without sending a message.
 ///
-/// Connects, performs the TLS handshake, EHLO and AUTH (password or XOAUTH2,
-/// chosen by `auth_scheme`), then closes. Used by the settings connection
+/// Connects, performs the TLS handshake, EHLO and AUTH, then closes. OAuth
+/// accounts use XOAUTH2 only when the server advertises it; otherwise a
+/// stored password is used when one exists. Used by the settings connection
 /// check so a broken outgoing path is visible before a send fails.
 #[allow(clippy::too_many_arguments)]
 pub async fn test_connection(
@@ -125,7 +145,20 @@ pub async fn test_connection(
         auth_scheme: auth_scheme.to_owned(),
         trusted_cert_der: trusted_cert_der.map(<[u8]>::to_vec),
     };
-    let transport = build_transport(&request)?;
+    match run_test(&request).await {
+        Err(error) if xoauth2_unavailable(&request, &error) => {
+            if request.smtp_pass.is_empty() {
+                Err(xoauth2_unsupported_error())
+            } else {
+                run_test(&password_fallback(&request)).await
+            }
+        }
+        result => result,
+    }
+}
+
+async fn run_test(request: &SendRequest) -> Result<(), SmtpError> {
+    let transport = build_transport(request)?;
     let connected = transport
         .test_connection()
         .await
@@ -137,6 +170,30 @@ pub async fn test_connection(
             "SMTP server did not confirm the connection".into(),
         ))
     }
+}
+
+/// Whether the server refused XOAUTH2 because it does not advertise the
+/// mechanism. lettre checks the EHLO `AUTH` list before sending any
+/// credentials and reports this exact failure when none of the offered
+/// mechanisms is available.
+fn xoauth2_unavailable(request: &SendRequest, error: &SmtpError) -> bool {
+    request.auth_scheme == "xoauth2"
+        && error
+            .to_string()
+            .contains("No compatible authentication mechanism")
+}
+
+fn xoauth2_unsupported_error() -> SmtpError {
+    SmtpError::Build("SMTP server does not offer XOAUTH2 authentication".into())
+}
+
+/// Same request with password authentication, for a server that does not
+/// advertise XOAUTH2 on an account that still has a stored password.
+fn password_fallback(request: &SendRequest) -> SendRequest {
+    let mut fallback = request.clone();
+    fallback.auth_scheme = "plain".to_owned();
+    fallback.oauth_token = None;
+    fallback
 }
 
 fn build_message(req: &SendRequest) -> Result<Message, SmtpError> {
@@ -341,39 +398,146 @@ fn build_transport(req: &SendRequest) -> Result<AsyncSmtpTransport<Tokio1Executo
         .tls(tls)
         .timeout(Some(Duration::from_secs(30)));
 
-    transport_builder = match req.auth_scheme.as_str() {
-        "xoauth2" => {
-            let token = req.oauth_token.as_deref().unwrap_or("");
-            let sasl = build_xoauth2_sasl(&req.smtp_user, token);
-            transport_builder
-                .credentials(Credentials::new(req.smtp_user.clone(), sasl))
-                .authentication(vec![Mechanism::Plain])
-        }
-        _ => transport_builder.credentials(Credentials::new(
-            req.smtp_user.clone(),
-            req.smtp_pass.clone(),
-        )),
-    };
+    let (credentials, mechanisms) = auth_for(
+        &req.auth_scheme,
+        &req.smtp_user,
+        &req.smtp_pass,
+        req.oauth_token.as_deref(),
+    );
+    transport_builder = transport_builder.credentials(credentials);
+    if let Some(mechanisms) = mechanisms {
+        transport_builder = transport_builder.authentication(mechanisms);
+    }
 
     Ok(transport_builder.build())
+}
+
+/// Credentials and, for XOAUTH2, the mechanism to use for an SMTP connection.
+///
+/// XOAUTH2 passes the raw access token: lettre builds the
+/// `user=…\x01auth=Bearer …\x01\x01` payload and base64-encodes it. Passing an
+/// already encoded payload as a password makes lettre send AUTH PLAIN, which
+/// Gmail rejects with 535 "Username and Password not accepted".
+fn auth_for(
+    auth_scheme: &str,
+    smtp_user: &str,
+    smtp_pass: &str,
+    oauth_token: Option<&str>,
+) -> (Credentials, Option<Vec<Mechanism>>) {
+    if auth_scheme == "xoauth2" {
+        (
+            Credentials::new(
+                smtp_user.to_owned(),
+                oauth_token.unwrap_or_default().to_owned(),
+            ),
+            Some(vec![Mechanism::Xoauth2]),
+        )
+    } else {
+        (
+            Credentials::new(smtp_user.to_owned(), smtp_pass.to_owned()),
+            None,
+        )
+    }
 }
 
 fn uses_implicit_tls(port: u16) -> bool {
     port == 465
 }
 
-fn build_xoauth2_sasl(username: &str, token: &str) -> String {
-    let raw = format!("user={username}\x01auth=Bearer {token}\x01\x01");
-    base64::engine::general_purpose::STANDARD.encode(raw)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::uses_implicit_tls;
+    use super::{
+        auth_for, password_fallback, uses_implicit_tls, xoauth2_unavailable, Mechanism,
+        SendRequest, SmtpError,
+    };
+
+    fn base_request() -> SendRequest {
+        SendRequest {
+            from: "sender@example.com".to_owned(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: String::new(),
+            body_text: None,
+            body_html: None,
+            pgp_mime_mode: None,
+            pgp_signature: None,
+            calendar_method: None,
+            calendar_ics: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
+            smtp_host: "smtp.example.com".to_owned(),
+            smtp_port: 587,
+            smtp_user: "user@example.com".to_owned(),
+            smtp_pass: String::new(),
+            oauth_token: None,
+            auth_scheme: "plain".to_owned(),
+            trusted_cert_der: None,
+        }
+    }
 
     #[test]
     fn smtp_465_uses_implicit_tls() {
         assert!(uses_implicit_tls(465));
         assert!(!uses_implicit_tls(587));
+    }
+
+    #[test]
+    fn xoauth2_uses_the_raw_token_and_native_mechanism() {
+        let (credentials, mechanisms) =
+            auth_for("xoauth2", "user@example.com", "", Some("ya29.token"));
+
+        assert_eq!(mechanisms, Some(vec![Mechanism::Xoauth2]));
+        assert_eq!(
+            Mechanism::Xoauth2.response(&credentials, None).unwrap(),
+            "user=user@example.com\x01auth=Bearer ya29.token\x01\x01"
+        );
+    }
+
+    #[test]
+    fn password_accounts_keep_the_default_mechanisms() {
+        let (_, mechanisms) = auth_for("plain", "user@example.com", "secret", None);
+        assert_eq!(mechanisms, None);
+    }
+
+    #[test]
+    fn an_unadvertised_xoauth2_mechanism_falls_back_to_a_stored_password() {
+        let mut request = base_request();
+        request.auth_scheme = "xoauth2".to_owned();
+        request.oauth_token = Some("ya29.token".to_owned());
+        request.smtp_pass = "app-password".to_owned();
+
+        let unsupported = SmtpError::Send(
+            "client error: No compatible authentication mechanism was found".to_owned(),
+        );
+        assert!(xoauth2_unavailable(&request, &unsupported));
+
+        let fallback = password_fallback(&request);
+        assert_eq!(fallback.auth_scheme, "plain");
+        assert_eq!(fallback.oauth_token, None);
+        assert_eq!(fallback.smtp_pass, "app-password");
+    }
+
+    #[test]
+    fn rejected_xoauth2_credentials_do_not_fall_back_to_a_password() {
+        let mut request = base_request();
+        request.auth_scheme = "xoauth2".to_owned();
+        request.oauth_token = Some("ya29.token".to_owned());
+        request.smtp_pass = "app-password".to_owned();
+
+        let rejected = SmtpError::Send(
+            "permanent error (535): 5.7.8 Username and Password not accepted".to_owned(),
+        );
+        assert!(!xoauth2_unavailable(&request, &rejected));
+    }
+
+    #[test]
+    fn password_accounts_never_fall_back() {
+        let request = base_request();
+        let unsupported = SmtpError::Send(
+            "client error: No compatible authentication mechanism was found".to_owned(),
+        );
+        assert!(!xoauth2_unavailable(&request, &unsupported));
     }
 }

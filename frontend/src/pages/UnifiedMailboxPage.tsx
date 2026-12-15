@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useOutletContext, useParams, useSearchParams } from 'react-router-dom'
+import { useOutletContext, useParams, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { MessageList } from '@/widgets/MessageList'
 import { MailListControls, type MailFilter } from '@/widgets/MailListControls'

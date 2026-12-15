@@ -10,7 +10,7 @@ const toastMocks = vi.hoisted(() => ({
 const navigateMock = vi.hoisted(() => vi.fn())
 
 vi.mock('sonner', () => ({ toast: toastMocks }))
-vi.mock('react-router-dom', () => ({ useNavigate: () => navigateMock }))
+vi.mock('react-router', () => ({ useNavigate: () => navigateMock }))
 
 beforeEach(() => {
   toastMocks.loading.mockReset()

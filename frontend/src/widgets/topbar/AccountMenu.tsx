@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { Settings, LogOut, Layers, X } from 'lucide-react'
 import { cn } from '@/shared/lib/utils'

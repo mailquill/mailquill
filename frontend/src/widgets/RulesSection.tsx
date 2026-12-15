@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { Plus, Trash2, Pencil, ChevronLeft, X, Code2, UploadCloud } from 'lucide-react'
 import { cn } from '@/shared/lib/utils'

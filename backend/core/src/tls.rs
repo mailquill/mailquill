@@ -16,6 +16,10 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 
+#[expect(
+    deprecated,
+    reason = "Mailquill explicitly uses the ring provider, which does not offer post-quantum groups"
+)]
 fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

@@ -40,8 +40,8 @@ urlencoding = { workspace = true }
 figment = { version = "0.10", features = ["toml", "env"] }
 # YAML config files. figment's own `yaml` feature pulls in the deprecated
 # serde_yaml and the unmaintained unsafe-libyaml (RUSTSEC-2024-0449).
-serde-saphyr = { version = "2.2", default-features = false, features = ["figment"] }
-web-push-native = "0.5"
+serde-saphyr = { version = "3.1", default-features = false, features = ["figment"] }
+web-push-native = "0.6"
 p256 = "0.14"
 clap = { version = "4", features = ["derive"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import path from 'path'
-import { version } from './package.json' with { type: 'json' }
+import packageJson from './package.json' with { type: 'json' }
 
 // In dev the Vite server (default :5173) must forward API calls to the Rust
 // backend. The repo-local .env uses :8765 to avoid the common :8080 collision;
@@ -13,7 +13,7 @@ const API_TARGET = process.env.VITE_API_TARGET ?? 'http://127.0.0.1:8765'
 export default defineConfig({
   // package.json is the single source of truth for the app version.
   define: {
-    __APP_VERSION__: JSON.stringify(version),
+    __APP_VERSION__: JSON.stringify(packageJson.version),
   },
   build: {
     rolldownOptions: {
@@ -22,7 +22,7 @@ export default defineConfig({
           groups: [
             {
               name: 'react-vendor',
-              test: /node_modules[\\/](?:react|react-dom|react-router|react-router-dom|scheduler)[\\/]/,
+              test: /node_modules[\\/](?:react|react-dom|react-router|scheduler)[\\/]/,
               priority: 20,
             },
           ],

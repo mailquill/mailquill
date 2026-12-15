@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from '@/shared/i18n'
 import { ContactsPage } from './ContactsPage'
@@ -35,8 +35,8 @@ vi.mock('@/shared/hooks/useModuleNav', () => ({
   useModuleNav: () => ({ contactGroup }),
 }))
 
-vi.mock('react-router-dom', async (importOriginal) => ({
-  ...await importOriginal<typeof import('react-router-dom')>(),
+vi.mock('react-router', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react-router')>(),
   useOutletContext: () => ({ openCompose: vi.fn() }),
 }))
 

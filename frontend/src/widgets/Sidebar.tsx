@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { ElementType } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
+import { Link, useParams, useNavigate, useLocation } from 'react-router'
 import {
   Inbox,
   Send,

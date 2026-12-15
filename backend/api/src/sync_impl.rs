@@ -123,10 +123,9 @@ impl SyncAppState for AppState {
                         })?;
                     let auth_bytes =
                         base64::Engine::decode(&B64URL, &auth).map_err(|e| e.to_string())?;
-                    if auth_bytes.len() != Auth::default().len() {
-                        return Err("auth secret must be 16 bytes".into());
-                    }
-                    Ok((uri, public, Auth::clone_from_slice(&auth_bytes)))
+                    let auth = Auth::try_from(auth_bytes)
+                        .map_err(|_| "auth secret must be 16 bytes".to_owned())?;
+                    Ok((uri, public, auth))
                 });
             let (uri, ua_public, ua_auth) = match parsed {
                 Ok(parts) => parts,

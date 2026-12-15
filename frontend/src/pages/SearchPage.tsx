@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { useOutletContext, useSearchParams } from 'react-router-dom'
+import { useOutletContext, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { MessageList } from '@/widgets/MessageList'
 import { ThreadDetail } from '@/widgets/ReadingPane'

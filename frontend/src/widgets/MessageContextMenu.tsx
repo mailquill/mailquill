@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 import { MailCheck, Mail, Archive, Trash2, FolderInput, ChevronRight, Wand2, ShieldCheck } from 'lucide-react'
 import { cn } from '@/shared/lib/utils'
 import { useClickOutside } from '@/shared/hooks/useClickOutside'

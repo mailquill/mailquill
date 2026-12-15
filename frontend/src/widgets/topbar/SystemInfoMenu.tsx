@@ -15,7 +15,7 @@ interface Dependency {
 
 const OSS: Dependency[] = [
   { name: 'React', version: '19.x', license: 'MIT', copyright: '© Meta Platforms, Inc. and affiliates', url: 'https://github.com/facebook/react' },
-  { name: 'React Router', version: '7.x', license: 'MIT', copyright: '© Remix Software, Inc.', url: 'https://github.com/remix-run/react-router' },
+  { name: 'React Router', version: '8.x', license: 'MIT', copyright: '© Remix Software, Inc.', url: 'https://github.com/remix-run/react-router' },
   { name: 'TanStack Query', version: '5.x', license: 'MIT', copyright: '© Tanner Linsley', url: 'https://github.com/TanStack/query' },
   { name: 'Zustand', version: '5.x', license: 'MIT', copyright: '© Paul Henschel', url: 'https://github.com/pmndrs/zustand' },
   { name: 'Tailwind CSS', version: '4.x', license: 'MIT', copyright: '© Tailwind Labs, Inc.', url: 'https://github.com/tailwindlabs/tailwindcss' },

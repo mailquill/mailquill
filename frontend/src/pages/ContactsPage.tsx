@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useOutletContext, useSearchParams } from 'react-router-dom'
+import { useOutletContext, useSearchParams } from 'react-router'
 import { Building2, Edit3, Mail, MapPin, Phone, Plus, Search, Trash2, UserRound, Users } from 'lucide-react'
 import { cn } from '@/shared/lib/utils'
 import { accountColor, accountInitials } from '@/shared/lib/avatar'

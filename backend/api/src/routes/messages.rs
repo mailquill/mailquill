@@ -578,7 +578,9 @@ pub async fn archive_message(
 
 /// `DELETE /api/messages/{id}`: delete a message. Local drafts are removed
 /// outright; mail already in the trash folder (by folder type) is expunged;
-/// anything else is moved to Trash. The row is hidden locally first. Returns 204.
+/// anything else is moved to Trash. On Gmail the message leaves every folder
+/// it is listed in, the archive included. The rows are hidden locally first.
+/// Returns 204.
 pub async fn delete_message(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
@@ -595,40 +597,68 @@ pub async fn delete_message(
         crate::routes::drafts::delete_local_draft(&state, &user_db, &message_id).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let (account_id, uid, folder_full_path) = get_message_location(&user_db, &message_id).await?;
 
-    // Already-in-trash means hard delete. Detect by the folder's type, not its
-    // name — localized servers call it "Papierkorb", "Corbeille", etc.
-    let src_type: Option<String> = sqlx::query_scalar(
-        "SELECT f.folder_type FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
-    )
-    .bind(&message_id)
-    .fetch_optional(&user_db)
-    .await?
-    .flatten();
-    let is_trash = src_type.as_deref() == Some("TRASH");
-
-    // Hide the row before queueing the IMAP side: queueing waits while the
+    // Hide the rows before queueing the IMAP side: queueing waits while the
     // account's sync task is busy, and the delete has to stick even then.
-    sqlx::query("UPDATE messages SET is_deleted = 1 WHERE id = ?")
-        .bind(&message_id)
-        .execute(&user_db)
-        .await?;
-
-    // Hard delete (expunge) in the trash, soft delete (move to Trash) elsewhere.
-    let dest = if is_trash { None } else { Some("Trash") };
-    enqueue_message_op(
-        &state,
-        &user.0,
-        &user_db,
-        &account_id,
-        uid,
-        &folder_full_path,
-        dest,
-    )
-    .await;
+    let hidden = hide_deleted_message(&user_db, &message_id).await?;
+    if hidden.is_empty() {
+        return Err(AppError::NotFound);
+    }
+    for row in hidden {
+        // Hard delete (expunge) in the trash, soft delete (move to Trash)
+        // elsewhere. Detect the trash by the folder's type, not its name:
+        // localized servers call it "Papierkorb", "Corbeille", etc.
+        let dest = if row.folder_type == "TRASH" { None } else { Some("Trash") };
+        enqueue_message_op(
+            &state,
+            &user.0,
+            &user_db,
+            &row.account_id,
+            row.uid as u32,
+            &row.folder_path,
+            dest,
+        )
+        .await;
+    }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where a row hidden by [`hide_deleted_message`] lives on the server.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct HiddenRow {
+    account_id: String,
+    uid: i64,
+    folder_path: String,
+    folder_type: String,
+}
+
+/// Hide a message and, on Gmail, its copies in the other folders (see
+/// [`db::queries::delete_scope_sql`]). Returns the hidden rows, each of which
+/// still needs its server-side operation; empty when the message is unknown.
+async fn hide_deleted_message(
+    db: &sqlx::SqlitePool,
+    message_id: &str,
+) -> Result<Vec<HiddenRow>, sqlx::Error> {
+    let scope = db::queries::delete_scope_sql("id = ?");
+    let select = format!(
+        "SELECT m.account_id, m.uid, f.full_path AS folder_path, f.folder_type \
+         FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id IN ({scope}) ORDER BY m.id <> ?, f.full_path"
+    );
+    let update = format!("UPDATE messages SET is_deleted = 1 WHERE id IN ({scope})");
+
+    let mut tx = db.begin().await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(select.as_str()))
+        .bind(message_id)
+        .bind(message_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(update.as_str()))
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// `POST /api/messages/{id}/move`: move the message to another folder of the
@@ -1072,4 +1102,150 @@ pub async fn enqueue_flag_op(
         .sync_manager
         .queue_flag_flush(user_id.to_owned(), account_id)
         .await;
+}
+
+#[cfg(test)]
+pub(crate) mod delete_tests {
+    use super::hide_deleted_message;
+
+    /// A migrated in-memory mail database with three accounts: `oauth` (Gmail
+    /// over OAuth), `password` (Gmail over plain IMAP) and `other` (another
+    /// provider). Each has the folders INBOX, Archive and Trash and the same
+    /// mail: `one` and `two` in INBOX and Archive, plus a `two` in Trash.
+    /// Message ids read `<account>/<folder>/<name>`.
+    pub(crate) async fn db_with_copies() -> sqlx::SqlitePool {
+        // One connection: every pooled connection would otherwise open its
+        // own empty in-memory database.
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrations::run_mail_migrations(&db).await.unwrap();
+        for (account, kind, host) in [
+            ("oauth", "gmail_imap", "imap.gmail.com"),
+            ("password", "imap", "imap.gmail.com"),
+            ("other", "imap", "imap.example.org"),
+        ] {
+            sqlx::query(
+                "INSERT INTO email_accounts
+                 (id, display_name, primary_email, imap_host, imap_port, imap_auth_scheme,
+                  smtp_host, smtp_port, smtp_auth_scheme, credentials_encrypted, provider_kind)
+                 VALUES (?, 'A', 'a@example.org', ?, 993, 'plain', 'smtp', 465, 'plain', X'00', ?)",
+            )
+            .bind(account)
+            .bind(host)
+            .bind(kind)
+            .execute(&db)
+            .await
+            .unwrap();
+            for folder in ["INBOX", "Archive", "Trash"] {
+                sqlx::query("INSERT INTO folders (id, account_id, name, full_path, folder_type) VALUES (?, ?, ?, ?, ?)")
+                    .bind(format!("{account}/{folder}"))
+                    .bind(account)
+                    .bind(folder)
+                    .bind(folder)
+                    .bind(folder.to_uppercase())
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            for (folder, uid, name) in [
+                ("INBOX", 1, "one"),
+                ("INBOX", 2, "two"),
+                ("Archive", 11, "one"),
+                ("Archive", 12, "two"),
+                ("Trash", 22, "two"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO messages (id, account_id, folder_id, uid, message_id_header, subject, snippet, from_addr, to_addrs, internal_date)
+                     VALUES (?, ?, ?, ?, ?, '', '', '', '', '2026-01-01T00:00:00Z')",
+                )
+                .bind(format!("{account}/{folder}/{name}"))
+                .bind(account)
+                .bind(format!("{account}/{folder}"))
+                .bind(uid)
+                .bind(format!("<{name}@example.org>"))
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        }
+        db
+    }
+
+    /// Ids of all hidden rows, sorted.
+    pub(crate) async fn hidden(db: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM messages WHERE is_deleted = 1 ORDER BY id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    async fn delete(db: &sqlx::SqlitePool, id: &str) -> Vec<(String, i64)> {
+        hide_deleted_message(db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.folder_path, row.uid))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_gmail_mail_from_the_inbox_also_removes_it_from_the_archive() {
+        for account in ["oauth", "password"] {
+            let db = db_with_copies().await;
+
+            let queued = delete(&db, &format!("{account}/INBOX/one")).await;
+
+            assert_eq!(queued, [("INBOX".to_owned(), 1), ("Archive".to_owned(), 11)]);
+            assert_eq!(
+                hidden(&db).await,
+                [format!("{account}/Archive/one"), format!("{account}/INBOX/one")],
+                "other mail and other accounts stay"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_mail_elsewhere_leaves_the_separate_archive_message() {
+        let db = db_with_copies().await;
+
+        let queued = delete(&db, "other/INBOX/one").await;
+
+        assert_eq!(queued, [("INBOX".to_owned(), 1)]);
+        assert_eq!(hidden(&db).await, ["other/INBOX/one"]);
+    }
+
+    #[tokio::test]
+    async fn the_trash_and_the_mailbox_are_deleted_from_separately() {
+        let db = db_with_copies().await;
+        assert_eq!(delete(&db, "oauth/Trash/two").await, [("Trash".to_owned(), 22)]);
+        assert_eq!(hidden(&db).await, ["oauth/Trash/two"]);
+
+        let db = db_with_copies().await;
+        delete(&db, "oauth/INBOX/two").await;
+        assert_eq!(hidden(&db).await, ["oauth/Archive/two", "oauth/INBOX/two"]);
+    }
+
+    #[tokio::test]
+    async fn mail_without_a_message_id_has_no_copies() {
+        for header in [None, Some("")] {
+            let db = db_with_copies().await;
+            sqlx::query("UPDATE messages SET message_id_header = ?")
+                .bind(header)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert_eq!(delete(&db, "oauth/INBOX/one").await, [("INBOX".to_owned(), 1)]);
+            assert_eq!(hidden(&db).await, ["oauth/INBOX/one"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_message_hides_nothing() {
+        let db = db_with_copies().await;
+        assert!(delete(&db, "missing").await.is_empty());
+        assert!(hidden(&db).await.is_empty());
+    }
 }

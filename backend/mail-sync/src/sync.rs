@@ -2075,7 +2075,9 @@ async fn run_message_op(
 
 /// Drop an outbox row whose retry budget is spent and show its message again.
 /// The next flag reconciliation hides it once more should the server have
-/// removed it after all.
+/// removed it after all. The folder's snapshot is forgotten for that: with it,
+/// the next cycle would skip the folder or ask for changed flags only, and
+/// neither notices a message that is already gone.
 async fn abandon_message_op(
     account_id: &str,
     id: i64,
@@ -2091,6 +2093,13 @@ async fn abandon_message_op(
         "UPDATE messages SET is_deleted = 0 WHERE uid = ? AND folder_id IN (SELECT id FROM folders WHERE account_id = ? AND full_path = ?)",
     )
     .bind(i64::from(uid))
+    .bind(account_id)
+    .bind(folder_path)
+    .execute(db)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE folders SET synced_modseq = NULL, synced_uidnext = NULL, synced_exists = NULL WHERE account_id = ? AND full_path = ?",
+    )
     .bind(account_id)
     .bind(folder_path)
     .execute(db)
@@ -2692,6 +2701,10 @@ mod reconciliation_tests {
             .execute(&db)
             .await
             .unwrap();
+        sqlx::query("UPDATE folders SET synced_modseq = 40, synced_uidnext = 8, synced_exists = 1")
+            .execute(&db)
+            .await
+            .unwrap();
         queue_op(&db, "Papierkorb", 7, "expunge", None).await;
         sqlx::query("UPDATE pending_message_ops SET attempts = ?")
             .bind(MAX_MESSAGE_OP_ATTEMPTS - 1)
@@ -2711,6 +2724,12 @@ mod reconciliation_tests {
             .await
             .unwrap();
         assert!(!hidden, "the local row is un-hidden so the user sees the delete did not happen");
+        let compared_in_full: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM folders WHERE synced_modseq IS NULL")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(compared_in_full, ["ft"], "the next cycle compares that folder with the server");
     }
 
     async fn flags(db: &sqlx::SqlitePool, uid: i64) -> (bool, bool, bool) {

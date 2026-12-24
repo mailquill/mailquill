@@ -162,63 +162,7 @@ pub async fn bulk_action(
         (pred, binds)
     };
 
-    // The outbox rows go in first, in the same transaction as the local
-    // change: whatever the UPDATE hides is guaranteed to have a server-side
-    // operation waiting, even if the process dies right after the commit.
-    // `messages` is the only table the predicate names, so the selected ids
-    // feed both statements through a sub-select.
-    let (outbox_sql, set_sql): (String, &str) = match req.action.as_str() {
-        "read" | "flag" => {
-            let flag = if req.action == "read" { "seen" } else { "flagged" };
-            (
-                format!(
-                    "INSERT INTO pending_flag_ops (account_id, folder_path, uid, flag, value) \
-                     SELECT m.account_id, f.full_path, m.uid, '{flag}', 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
-                     WHERE m.is_local_draft = 0 AND m.id IN (SELECT id FROM messages WHERE {where_sql}) \
-                     ON CONFLICT(account_id, folder_path, uid, flag) DO UPDATE SET value = excluded.value, attempts = 0"
-                ),
-                if flag == "seen" { "is_read = 1" } else { "is_flagged = 1" },
-            )
-        }
-        // Archive and delete both hide the rows locally now; the queued move
-        // (or expunge for mail already in the trash — detected by folder
-        // type, since localized servers call it "Papierkorb", "Corbeille",
-        // etc.) and the next sync reconcile their real location.
-        "archive" | "delete" => {
-            let (op, dest) = if req.action == "archive" {
-                ("'move'", "'Archive'")
-            } else {
-                (
-                    "CASE WHEN f.folder_type = 'TRASH' THEN 'expunge' ELSE 'move' END",
-                    "CASE WHEN f.folder_type = 'TRASH' THEN NULL ELSE 'Trash' END",
-                )
-            };
-            (
-                format!(
-                    "INSERT INTO pending_message_ops (account_id, folder_path, uid, op, dest_folder) \
-                     SELECT m.account_id, f.full_path, m.uid, {op}, {dest} FROM messages m JOIN folders f ON f.id = m.folder_id \
-                     WHERE m.is_local_draft = 0 AND m.id IN (SELECT id FROM messages WHERE {where_sql}) \
-                     ON CONFLICT(account_id, folder_path, uid) DO UPDATE SET op = excluded.op, dest_folder = excluded.dest_folder, attempts = 0"
-                ),
-                "is_deleted = 1",
-            )
-        }
-        _ => return Err(AppError::Unprocessable("invalid action".into())),
-    };
-    let update_sql = format!("UPDATE messages SET {set_sql} WHERE {where_sql} RETURNING account_id");
-
-    let mut tx = user_db.begin().await?;
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(outbox_sql.as_str()));
-    for b in &binds {
-        q = q.bind(b);
-    }
-    q.execute(&mut *tx).await?;
-    let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(update_sql.as_str()));
-    for b in &binds {
-        q = q.bind(b);
-    }
-    let affected = q.fetch_all(&mut *tx).await?;
-    tx.commit().await?;
+    let affected = apply_bulk_action(&user_db, &req.action, &where_sql, &binds).await?;
 
     // One nudge per touched account; the sync task drains the whole outbox in
     // a single pass over one connection.
@@ -241,6 +185,83 @@ pub async fn bulk_action(
     }
 
     Ok(Json(json!({ "affected": affected.len() })))
+}
+
+/// Apply a bulk action to the messages matching `where_sql` and record the
+/// server-side operations it needs. Returns the account id of every changed
+/// row. A delete also covers the Gmail copies of the matching messages (see
+/// [`db::queries::delete_scope_sql`]).
+async fn apply_bulk_action(
+    db: &sqlx::SqlitePool,
+    action: &str,
+    where_sql: &str,
+    binds: &[String],
+) -> Result<Vec<String>, AppError> {
+    // `messages` is the only table the predicate names, so the selected ids
+    // feed both statements through a sub-select.
+    let scope_sql = if action == "delete" {
+        db::queries::delete_scope_sql(where_sql)
+    } else {
+        format!("SELECT id FROM messages WHERE {where_sql}")
+    };
+
+    // The outbox rows go in first, in the same transaction as the local
+    // change: whatever the UPDATE hides is guaranteed to have a server-side
+    // operation waiting, even if the process dies right after the commit.
+    let (outbox_sql, set_sql): (String, &str) = match action {
+        "read" | "flag" => {
+            let flag = if action == "read" { "seen" } else { "flagged" };
+            (
+                format!(
+                    "INSERT INTO pending_flag_ops (account_id, folder_path, uid, flag, value) \
+                     SELECT m.account_id, f.full_path, m.uid, '{flag}', 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE m.is_local_draft = 0 AND m.id IN ({scope_sql}) \
+                     ON CONFLICT(account_id, folder_path, uid, flag) DO UPDATE SET value = excluded.value, attempts = 0"
+                ),
+                if flag == "seen" { "is_read = 1" } else { "is_flagged = 1" },
+            )
+        }
+        // Archive and delete both hide the rows locally now; the queued move
+        // (or expunge for mail already in the trash — detected by folder
+        // type, since localized servers call it "Papierkorb", "Corbeille",
+        // etc.) and the next sync reconcile their real location.
+        "archive" | "delete" => {
+            let (op, dest) = if action == "archive" {
+                ("'move'", "'Archive'")
+            } else {
+                (
+                    "CASE WHEN f.folder_type = 'TRASH' THEN 'expunge' ELSE 'move' END",
+                    "CASE WHEN f.folder_type = 'TRASH' THEN NULL ELSE 'Trash' END",
+                )
+            };
+            (
+                format!(
+                    "INSERT INTO pending_message_ops (account_id, folder_path, uid, op, dest_folder) \
+                     SELECT m.account_id, f.full_path, m.uid, {op}, {dest} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE m.is_local_draft = 0 AND m.id IN ({scope_sql}) \
+                     ON CONFLICT(account_id, folder_path, uid) DO UPDATE SET op = excluded.op, dest_folder = excluded.dest_folder, attempts = 0"
+                ),
+                "is_deleted = 1",
+            )
+        }
+        _ => return Err(AppError::Unprocessable("invalid action".into())),
+    };
+    let update_sql =
+        format!("UPDATE messages SET {set_sql} WHERE id IN ({scope_sql}) RETURNING account_id");
+
+    let mut tx = db.begin().await?;
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(outbox_sql.as_str()));
+    for b in binds {
+        q = q.bind(b);
+    }
+    q.execute(&mut *tx).await?;
+    let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(update_sql.as_str()));
+    for b in binds {
+        q = q.bind(b);
+    }
+    let affected = q.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(affected)
 }
 
 /// `GET /api/accounts/{id}/folders`: folders of the account with unread counts
@@ -430,4 +451,76 @@ pub async fn list_folder_messages(
         "total": page.total,
         "next_cursor": page.next_cursor,
     })))
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::apply_bulk_action;
+    use crate::routes::messages::delete_tests::{db_with_copies, hidden};
+
+    const VIEW: &str =
+        "folder_id IN (SELECT id FROM folders WHERE folder_type = ?) AND is_deleted = 0";
+
+    /// The move/expunge outbox as `account folder uid op`, sorted.
+    async fn outbox(db: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT account_id || ' ' || folder_path || ' ' || uid || ' ' || op FROM pending_message_ops ORDER BY 1",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deleting_the_whole_inbox_also_clears_gmail_archive_copies() {
+        let db = db_with_copies().await;
+
+        let mut affected = apply_bulk_action(&db, "delete", VIEW, &["INBOX".into()])
+            .await
+            .unwrap();
+
+        affected.sort();
+        assert_eq!(
+            affected,
+            ["oauth", "oauth", "oauth", "oauth", "other", "other", "password", "password", "password", "password"]
+        );
+        assert_eq!(
+            outbox(&db).await,
+            [
+                "oauth Archive 11 move",
+                "oauth Archive 12 move",
+                "oauth INBOX 1 move",
+                "oauth INBOX 2 move",
+                "other INBOX 1 move",
+                "other INBOX 2 move",
+                "password Archive 11 move",
+                "password Archive 12 move",
+                "password INBOX 1 move",
+                "password INBOX 2 move",
+            ],
+            "every hidden row has its server-side operation"
+        );
+        assert_eq!(hidden(&db).await.len(), affected.len());
+    }
+
+    #[tokio::test]
+    async fn emptying_the_trash_expunges_only_the_trash() {
+        let db = db_with_copies().await;
+        apply_bulk_action(&db, "delete", VIEW, &["TRASH".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox(&db).await,
+            ["oauth Trash 22 expunge", "other Trash 22 expunge", "password Trash 22 expunge"]
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_the_inbox_keeps_the_archive_copies() {
+        let db = db_with_copies().await;
+        apply_bulk_action(&db, "archive", VIEW, &["INBOX".into()])
+            .await
+            .unwrap();
+        assert!(hidden(&db).await.iter().all(|id| id.contains("/INBOX/")));
+    }
 }

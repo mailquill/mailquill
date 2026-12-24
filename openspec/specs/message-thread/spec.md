@@ -122,6 +122,10 @@ The system SHALL support deleting messages by moving them to Trash (soft delete)
 - **WHEN** a user deletes a message
 - **THEN** the message is moved to the account's Trash folder
 
+#### Scenario: Delete on Gmail
+- **WHEN** a user deletes a Gmail message that is also listed in other folders, such as All Mail (the archive)
+- **THEN** the message disappears from all of those folders at once, and from every unified view except Trash
+
 #### Scenario: Hard delete from Trash
 - **WHEN** a user deletes a message already in Trash
 - **THEN** the \\Deleted flag is set and EXPUNGE is issued

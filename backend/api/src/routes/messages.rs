@@ -647,7 +647,10 @@ async fn hide_deleted_message(
     );
     let update = format!("UPDATE messages SET is_deleted = 1 WHERE id IN ({scope})");
 
-    let mut tx = db.begin().await?;
+    // Take the write lock up front. A transaction that starts with a read
+    // cannot wait for another writer when it turns to writing: SQLite fails it
+    // with "database is locked" at once, whatever the busy timeout.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(select.as_str()))
         .bind(message_id)
         .bind(message_id)

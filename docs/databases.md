@@ -23,7 +23,13 @@ PRAGMA cache_size=-65536;     # 64 MiB page cache
 PRAGMA mmap_size=268435456;   # 256 MiB mmap
 PRAGMA temp_store=MEMORY;
 PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=30000;    # wait for another writer instead of failing
 ```
+
+The busy timeout does not cover a transaction that reads first and writes
+later: SQLite fails its first write with "database is locked" at once when
+another connection is writing or has written since the read. Start such a
+transaction with `begin_with("BEGIN IMMEDIATE")`.
 
 ## `app.db` — global database
 

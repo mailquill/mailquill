@@ -52,7 +52,9 @@ pub async fn reset_password(
 ) -> Result<(), PasswordResetError> {
     let email = email.trim().to_lowercase();
     let hash = hash_password(password)?;
-    let mut transaction = db.begin().await?;
+    // Reads before it writes, so it needs the write lock up front to wait for
+    // another writer instead of failing with "database is locked".
+    let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
     let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
         .bind(&email)
         .fetch_optional(&mut *transaction)

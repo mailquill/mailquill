@@ -63,7 +63,9 @@ pub async fn link_legacy_source(
     source_id: &str,
     email_account_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = db.begin().await?;
+    // Reads before it writes, so it needs the write lock up front to wait for
+    // another writer instead of failing with "database is locked".
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let occupied: Option<String> = sqlx::query_scalar(
         "SELECT id FROM contact_accounts WHERE email_account_id = ? AND id <> ?",
     )
@@ -95,7 +97,9 @@ pub async fn reconcile_mailbox_source(
     db: &SqlitePool,
     source: &MailboxSource,
 ) -> Result<String, sqlx::Error> {
-    let mut tx = db.begin().await?;
+    // Reads before it writes, so it needs the write lock up front to wait for
+    // another writer instead of failing with "database is locked".
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let existing: Option<String> =
         sqlx::query_scalar("SELECT id FROM contact_accounts WHERE email_account_id = ?")
             .bind(&source.email_account_id)

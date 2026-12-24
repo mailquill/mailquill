@@ -150,7 +150,8 @@ API providers loop on one connection). Logical destinations ("Trash",
 "Archive") resolve to the account's folder of that type at flush time. A
 rejected batch is retried uid by uid so one bad uid cannot block the rest;
 a row still failing after 10 attempts is dropped and its message un-hidden,
-so the user sees that the action did not happen. The table is also drained at
+so the user sees that the action did not happen, and its folder's snapshot is
+cleared so the next cycle compares the whole folder. The table is also drained at
 the start of every sync cycle, which covers a lost nudge or a restart.
 
 ## Local actions
@@ -162,6 +163,18 @@ consistent immediately, and the server-side change lands when the task
 flushes the outbox. Messages already in Trash (by folder type) are expunged
 instead of moved. Bulk actions (`/mailbox/bulk`) insert the outbox rows and
 apply the UPDATE in one transaction, then nudge once per affected account.
+
+On Gmail accounts (`gmail_imap`, `gmail_api`, or plain IMAP on
+`imap.gmail.com`) a delete also covers the message's live copies in the
+account's other folders, matched by Message-ID (`delete_scope_sql`). Gmail
+keeps one message and lists it per label and in "All Mail", which is synced as
+the archive, so a deleted inbox mail would otherwise stay in the archive view
+until the next sync of All Mail, or for good if that folder is no longer
+synced. Each copy gets its own pending op; one whose message has already left
+its folder counts as done. Trash is separate in both directions: expunging
+from it touches no other folder. On other providers each folder holds its own
+message and deleting a single message removes only that one, while deleting a
+conversation covers its copies on every provider.
 
 Read and flagged changes apply to every stored copy of the message (same
 Message-ID in another folder of the account, e.g. INBOX and Archive), each

@@ -25,6 +25,36 @@ pub const STARRED_COUNT_SQL: &str =
 pub const SYNCED_MESSAGE_COUNT_SQL: &str =
     "SELECT COALESCE(SUM(live_message_count), 0) FROM folders WHERE account_id = ? AND sync_enabled = 1";
 
+/// Select the ids of every row that deleting the messages matching `predicate`
+/// has to remove. `predicate` may only name columns of `messages`; its binds
+/// are used once.
+///
+/// Gmail keeps one message and lists it in one IMAP folder per label plus "All
+/// Mail", which is synced as the archive. Trashing it takes it out of all of
+/// them, so for Gmail accounts the selection includes the live copies with the
+/// same Message-ID. Elsewhere every folder holds a message of its own and only
+/// the matching rows are selected. A message in the trash is no copy of one
+/// outside it: emptying the trash must not reach back into the mailbox.
+pub fn delete_scope_sql(predicate: &str) -> String {
+    // CROSS JOIN fixes the join order: start from the few picked rows and find
+    // their copies through idx_msg_message_id.
+    format!(
+        "WITH picked AS (SELECT id, account_id, folder_id, message_id_header FROM messages WHERE {predicate}) \
+         SELECT id FROM picked \
+         UNION \
+         SELECT c.id FROM picked p \
+         CROSS JOIN email_accounts a ON a.id = p.account_id \
+         CROSS JOIN folders pf ON pf.id = p.folder_id \
+         CROSS JOIN messages c INDEXED BY idx_msg_message_id ON c.message_id_header = p.message_id_header \
+         CROSS JOIN folders cf ON cf.id = c.folder_id \
+         WHERE c.account_id = p.account_id AND c.is_deleted = 0 AND c.is_local_draft = 0 \
+         AND p.message_id_header <> '' \
+         AND pf.folder_type <> 'TRASH' AND cf.folder_type <> 'TRASH' \
+         AND (a.provider_kind IN ('gmail_imap', 'gmail_api') \
+              OR lower(a.imap_host) IN ('imap.gmail.com', 'imap.googlemail.com'))"
+    )
+}
+
 /// One conversation row as rendered in a mail list.
 #[derive(Serialize, Clone)]
 pub struct ThreadRow {

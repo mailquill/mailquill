@@ -100,16 +100,32 @@ impl GmailImapProvider {
     /// import was interrupted. This keeps label actions repairable without
     /// downloading the message again.
     async fn gmail_message_id(&mut self, folder: &str, uid: u32) -> Result<String, ProviderError> {
+        self.find_gmail_message_id(folder, uid)
+            .await?
+            .ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "Gmail did not return X-GM-MSGID for folder {folder} uid {uid}"
+                ))
+            })
+    }
+
+    /// Like [`Self::gmail_message_id`], but `None` when the message is not in
+    /// the folder any more. Trashing a message takes it out of all its folders
+    /// at once, so an operation queued for one of its other copies finds
+    /// nothing left to do.
+    async fn find_gmail_message_id(
+        &mut self,
+        folder: &str,
+        uid: u32,
+    ) -> Result<Option<String>, ProviderError> {
         if let Ok(remote_id) = self.ids.remote_id(folder, uid).await {
-            return Ok(remote_id);
+            return Ok(Some(remote_id));
         }
         let pairs = self.fetch_gmail_ids(folder, &uid.to_string()).await?;
         self.ids.set_many(folder, &pairs).await?;
-        self.ids.remote_id(folder, uid).await.map_err(|_| {
-            ProviderError::Other(format!(
-                "Gmail did not return X-GM-MSGID for folder {folder} uid {uid}"
-            ))
-        })
+        Ok(pairs
+            .into_iter()
+            .find_map(|(found, remote_id)| (found == uid).then_some(remote_id)))
     }
 
     /// `folder_type` of a stored folder (INBOX/ARCHIVE/TRASH/…), used to decide
@@ -326,21 +342,26 @@ impl MailProvider for GmailImapProvider {
 
     /// Move = relabel via the Gmail API. Trash → trash; All Mail (\All) →
     /// archive (drop INBOX); otherwise add the destination label and drop the
-    /// source label.
+    /// source label. A message that already left the source folder is skipped,
+    /// as `UID MOVE` does.
     async fn move_message(
         &mut self,
         src_folder: &str,
         uid: u32,
         dest_folder: &str,
     ) -> Result<(), ProviderError> {
-        let remote = self.gmail_message_id(src_folder, uid).await?;
+        let Some(remote) = self.find_gmail_message_id(src_folder, uid).await? else {
+            return Ok(());
+        };
         let dest_type = self.folder_type(dest_folder).await;
 
         match dest_type.as_str() {
             "TRASH" => {
-                self.rest
+                let trashed = self
+                    .rest
                     .post_json(&format!("{BASE}/messages/{remote}/trash"), &json!({}))
-                    .await?;
+                    .await;
+                unless_missing(trashed.map(|_| ()))?;
             }
             "ARCHIVE" => {
                 self.modify_labels(&remote, &[], &["INBOX"]).await?;
@@ -359,10 +380,10 @@ impl MailProvider for GmailImapProvider {
     }
 
     async fn delete_permanently(&mut self, folder: &str, uid: u32) -> Result<(), ProviderError> {
-        let remote = self.gmail_message_id(folder, uid).await?;
-        self.rest
-            .delete(&format!("{BASE}/messages/{remote}"))
-            .await?;
+        let Some(remote) = self.find_gmail_message_id(folder, uid).await? else {
+            return Ok(());
+        };
+        unless_missing(self.rest.delete(&format!("{BASE}/messages/{remote}")).await)?;
         self.ids.remove(folder, uid).await
     }
 
@@ -372,6 +393,14 @@ impl MailProvider for GmailImapProvider {
 
     async fn close(&mut self) -> Result<(), ProviderError> {
         self.imap.close().await
+    }
+}
+
+/// Count a delete as done when Gmail no longer has the message (404).
+fn unless_missing(result: Result<(), ProviderError>) -> Result<(), ProviderError> {
+    match result {
+        Err(ProviderError::Http { status: 404, .. }) => Ok(()),
+        other => other,
     }
 }
 
@@ -430,8 +459,23 @@ fn decode_modified_utf7_run(encoded: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_modified_utf7, decode_raw_message};
+    use super::{decode_modified_utf7, decode_raw_message, unless_missing};
+    use crate::provider::ProviderError;
     use serde_json::json;
+
+    #[test]
+    fn deleting_a_message_gmail_no_longer_has_counts_as_done() {
+        let http = |status| {
+            Err(ProviderError::Http {
+                status,
+                body: String::new(),
+            })
+        };
+        assert!(unless_missing(http(404)).is_ok());
+        assert!(unless_missing(http(403)).is_err());
+        assert!(unless_missing(http(503)).is_err());
+        assert!(unless_missing(Ok(())).is_ok());
+    }
 
     #[test]
     fn decodes_custom_label_names_for_api_correlation() {

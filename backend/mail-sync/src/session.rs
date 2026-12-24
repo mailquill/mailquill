@@ -802,17 +802,25 @@ pub async fn search_text(
 /// message id. Issued as a raw command because async-imap's typed `Fetch`
 /// doesn't expose the Gmail extension attributes; the response is fully drained
 /// up to the tagged completion so the session stays usable afterwards.
+///
+/// A uid missing from the result is no longer in the folder. A rejected command
+/// or a lost connection is therefore an error, never an empty result.
 pub async fn fetch_gmail_msgids(
     session: &mut ImapSession,
     uid_set: &str,
 ) -> Result<Vec<(u32, String)>, SessionError> {
-    use async_imap::imap_proto::{AttributeValue, Response};
+    use async_imap::imap_proto::{AttributeValue, Response, Status};
 
     let id = session
         .run_command(format!("UID FETCH {uid_set} (UID X-GM-MSGID)"))
         .await?;
     let mut out = Vec::new();
-    while let Some(resp) = session.read_response().await? {
+    loop {
+        let Some(resp) = session.read_response().await? else {
+            return Err(SessionError::Other(
+                "connection closed during UID FETCH X-GM-MSGID".into(),
+            ));
+        };
         match resp.parsed() {
             Response::Fetch(_, attrs) => {
                 let mut uid = None;
@@ -828,7 +836,14 @@ pub async fn fetch_gmail_msgids(
                     out.push((u, format!("{g:x}")));
                 }
             }
-            Response::Done { tag, .. } if *tag == id => break,
+            Response::Done { tag, status, .. } if *tag == id => {
+                if !matches!(status, Status::Ok) {
+                    return Err(SessionError::Other(format!(
+                        "UID FETCH X-GM-MSGID rejected by the server ({status:?})"
+                    )));
+                }
+                break;
+            }
             _ => {}
         }
     }
